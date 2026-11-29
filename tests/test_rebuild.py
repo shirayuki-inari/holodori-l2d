@@ -14,6 +14,10 @@ def test_rebuild_keeps_texture_bytes_and_expressions(tmp_path):
         encoding="utf-8",
     )
     (model_dir / "texture.png").write_bytes(b"synthetic PNG bytes")
+    (model_dir / "physics.json").write_text(json.dumps({"_rig": {
+        "Gravity": {"x": 4.371139e-8, "y": -1.0},
+        "Wind": {"x": 0.0, "y": 0.0}, "Fps": 60, "SubRigs": [],
+    }}), encoding="utf-8")
     expression_name = "live2d_exp_smile-01_04016_000"
     expression_dir = tmp_path / expression_name
     expression_dir.mkdir()
@@ -23,7 +27,7 @@ def test_rebuild_keeps_texture_bytes_and_expressions(tmp_path):
                 "Type": "Live2D Expression",
                 "FadeInTime": 0.2,
                 "FadeOutTime": 0.3,
-                "Parameters": [{"Id": "ParamAngleX", "Value": 0.5, "Blend": 1}],
+                "Parameters": [{"Id": 'Param"4.371139e-08', "Value": -4.371139e-8, "Blend": 1}],
             }
         ),
         encoding="utf-8",
@@ -35,9 +39,13 @@ def test_rebuild_keeps_texture_bytes_and_expressions(tmp_path):
     assert ref == "04016_004.4096/texture.png"
     assert (out / ref).read_bytes() == b"synthetic PNG bytes"
     assert (out / "04016_004.moc3").read_bytes() == b"MOC3synthetic"
-    expression = json.loads((out / "expressions/smile-01.exp3.json").read_text(encoding="utf-8"))
-    assert expression["Parameters"] == [
-        {"Id": "ParamAngleX", "Value": 0.5, "Blend": "Add"}
+    physics = (out / model["FileReferences"]["Physics"]).read_text(encoding="utf-8")
+    assert '"X": 0.00000004371139' in physics
+    assert json.loads(physics)["Meta"]["EffectiveForces"]["Gravity"]["X"] == 4.371139e-8
+    expression = (out / "expressions/smile-01.exp3.json").read_text(encoding="utf-8")
+    assert '"Value": -0.00000004371139' in expression
+    assert json.loads(expression)["Parameters"] == [
+        {"Id": 'Param"4.371139e-08', "Value": -4.371139e-8, "Blend": "Add"}
     ]
     with pytest.raises(ValueError, match="--force"):
         (model_dir / "texture.png").write_bytes(b"changed")

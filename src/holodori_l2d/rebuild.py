@@ -14,15 +14,27 @@ import re
 import struct
 import warnings
 import zlib
+from decimal import Decimal
 from pathlib import Path
 
 from .naming import validate_name
-from .util import json_bytes, use_utf8_stdio, write_checked
+from .util import use_utf8_stdio, write_checked
 
 
 BLENDS = {0: "Overwrite", 1: "Add", 2: "Multiply"}
 COMPONENTS = {0: "X", 1: "Y", 2: "Angle"}
 GROUPS = {"EyeBlink": ("ParamEyeLOpen", "ParamEyeROpen"), "LipSync": ("ParamMouthOpenY",)}
+JSON_EXPONENT = re.compile(r'"(?:[^"\\]|\\.)*"|(-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?[eE][+-]?[0-9]+)')
+
+
+def _cubism_json_bytes(value: object) -> bytes:
+    """Emit plain decimal numbers for Cubism's native JSON reader."""
+    text = json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False)
+    # Match complete strings so exponent-like text inside them is preserved.
+    text = JSON_EXPONENT.sub(
+        lambda token: format(Decimal(token[1]), "f") if token[1] is not None else token[0], text
+    )
+    return (text + "\n").encode("utf-8")
 
 
 def _vector(value: dict[str, float]) -> dict[str, float]:
@@ -217,8 +229,6 @@ def _motion_json(bundle_path: Path) -> tuple[str, dict]:
                     )
                     point_count += 3
             segment_count += 1
-        # Cubism's native JSON reader rejects tiny exponent-form numbers such
-        # as 2e-09 even though standard JSON permits them.
         segments = [round(value, 5) if isinstance(value, float) else value for value in segments]
         curves.append({"Target": "Parameter", "Id": name, "Segments": segments})
     if not curves:
@@ -311,7 +321,7 @@ def rebuild(
         files.append(relative)
 
     def write_json(relative: str, value: object) -> None:
-        write(relative, json_bytes(value))
+        write(relative, _cubism_json_bytes(value))
 
     model_source = None
     rig = None
