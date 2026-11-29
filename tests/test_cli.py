@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from holodori_l2d import cli
+from holodori_l2d import cli, export
+from holodori_l2d.naming import export_owner
 
 
 @dataclass
@@ -76,9 +77,18 @@ def test_prepare_offline_with_synthetic_assets(tmp_path, monkeypatch, asset_tool
 
     monkeypatch.setattr(cli, "_fetch_bundles", fake_fetch)
     monkeypatch.setattr(cli, "_extract_bundle", fake_extract)
-    result = cli.prepare(card_id, output_name=folder_name, model_name=title,
-                         card_info={"card_id": card_id, "card_name": title},
-                         output_root=tmp_path / "output", cache_root=cache, make_zip=True)
+    options = dict(output_name=folder_name, model_name=title,
+                   output_root=tmp_path / "output", cache_root=cache)
+    def fail_icon(*args, **kwargs):
+        raise OSError("cannot convert icon")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "save_icon", fail_icon)
+        with pytest.raises(OSError, match="cannot convert icon"):
+            cli.prepare(card_id, **options)
+        assert not list(options["output_root"].iterdir())
+
+    result = cli.prepare(card_id, **options, make_zip=True)
     out = Path(result["output_dir"])
     assert out.name == folder_name
     model = json.loads(Path(result["model"]).read_text(encoding="utf-8"))
@@ -86,7 +96,7 @@ def test_prepare_offline_with_synthetic_assets(tmp_path, monkeypatch, asset_tool
     assert (out / f"{title}.4096/texture.png").read_bytes() == b"synthetic PNG bytes"
     assert (out / model["FileReferences"]["Moc"]).read_bytes() == b"MOC3synthetic"
     assert result["expressions"] == 1 and result["motions"] == 0
-    assert cli.export_owner(out) == card_id
+    assert export_owner(out) == card_id
     vtube = json.loads(Path(result["vtube"]).read_text(encoding="utf-8"))
     assert vtube["FileReferences"]["Icon"] == "icon.jpg" and (out / "icon.jpg").is_file()
     info = json.loads((out / ".holodori-model.json").read_text(encoding="utf-8"))
@@ -96,6 +106,17 @@ def test_prepare_offline_with_synthetic_assets(tmp_path, monkeypatch, asset_tool
     assert f"{title}.vtube.json" not in info["files"]  # User settings are never cleaned up.
     with zipfile.ZipFile(result["zip"]) as archive:
         assert f"{folder_name}/{title}.model3.json" in archive.namelist()
+
+    customized = Path(result["vtube"])
+    customized.write_text("custom settings", encoding="utf-8")
+    before = {path: path.read_bytes() for path in out.rglob("*") if path.is_file()}
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "save_icon", fail_icon)
+        with pytest.raises(OSError, match="cannot convert icon"):
+            cli.prepare(card_id, **options, force=True)
+    assert {path: path.read_bytes() for path in out.rglob("*") if path.is_file()} == before
+    cli.prepare(card_id, **options, card_info={"card_id": "card-" + card_id}, force=True)
+    assert customized.read_text(encoding="utf-8") == "custom settings"
 
 
 def test_remove_stale_only_deletes_previously_generated_files(tmp_path):
@@ -108,13 +129,27 @@ def test_remove_stale_only_deletes_previously_generated_files(tmp_path):
     (tmp_path / "outside.txt").write_text("keep")
     (folder / ".holodori-model.json").write_text(json.dumps({"files": [
         "model.moc3", "motions/old.motion3.json", "../outside.txt"]}))
-    assert cli._remove_stale(folder, ["model.moc3"]) == ["../outside.txt", "motions/old.motion3.json"]
+    staged = tmp_path / "temp" / "model"
+    staged.mkdir(parents=True)
+    model = staged / "model.model3.json"
+    model.write_text("{}", encoding="utf-8")
+    (staged / "model.moc3").write_bytes(b"MOC3")
+    record = folder / ".holodori-model.json"
+    data = json.loads(record.read_text(encoding="utf-8"))
+    record.write_text(json.dumps({**data, "export_id": "card-x",
+                                  "files": [*data["files"], 7, "model.vtube.json"]}), encoding="utf-8")
+    _, removed = export.publish_export(staged, folder, [model.name, "model.moc3"], model,
+                                       {"export_id": "card-x", "files": [model.name, "model.moc3"]},
+                                       force=False)
+    assert removed == ["motions/old.motion3.json"]
     assert not (folder / "motions").exists()  # Emptied generated folders are removed too.
     assert (folder / "model.moc3").exists() and (folder / "user-notes.txt").exists()
     assert (folder / "model.vtube.json").exists() and (tmp_path / "outside.txt").exists()
     # Exports from older versions carry no file list, so nothing is removed.
-    (folder / ".holodori-model.json").write_text(json.dumps({"card_id": "card-x"}))
-    assert cli._remove_stale(folder, []) == []
+    record.write_text(json.dumps({"card_id": "card-x"}), encoding="utf-8")
+    assert export._stale_files(folder, []) == []
+    record.write_text(json.dumps({"files": "model.moc3"}), encoding="utf-8")
+    assert export._stale_files(folder, []) == []
 
 
 def test_fetch_bundles_retries_transient_responses_and_checks_integrity(tmp_path, monkeypatch, asset_tools):
@@ -203,3 +238,35 @@ def test_prepare_rejects_directory_owned_by_another_export(tmp_path, monkeypatch
 
     assert record.read_text(encoding="utf-8") == original
     assert (destination / "model.moc3").read_bytes() == b"original"
+
+
+def test_publication_rolls_back_when_replacing_files_fails(tmp_path, monkeypatch):
+    destination = tmp_path / "export"
+    destination.mkdir()
+    record = destination / ".holodori-model.json"
+    previous = '{"export_id": "owner", "files": ["old.png"]}'
+    record.write_text(previous, encoding="utf-8")
+    (destination / "old.png").write_bytes(b"stale")
+    (destination / "model.moc3").write_bytes(b"original")
+    staged = tmp_path / "stage" / "model"
+    staged.mkdir(parents=True)
+    model = staged / "model.model3.json"
+    model.write_text("{}", encoding="utf-8")
+    (staged / "model.moc3").write_bytes(b"new")
+
+    replace = Path.replace
+
+    def fail_record(source, target):
+        if source == staged / record.name:
+            raise OSError("cannot publish record")
+        return replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", fail_record)
+    files = ["model.moc3", model.name]
+    with pytest.raises(OSError, match="cannot publish record"):
+        export.publish_export(staged, destination, files, model, {"export_id": "owner", "files": files},
+                              force=True)
+    assert record.read_text(encoding="utf-8") == previous
+    assert (destination / "old.png").read_bytes() == b"stale"
+    assert (destination / "model.moc3").read_bytes() == b"original"
+    assert sorted(path.name for path in destination.iterdir()) == [record.name, "model.moc3", "old.png"]

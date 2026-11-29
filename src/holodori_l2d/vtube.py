@@ -8,7 +8,7 @@ from .naming import validate_name
 from .util import json_bytes, write_atomic
 
 
-def ensure_config(model_file: Path) -> Path:
+def ensure_config(model_file: Path, *, existing_icon: bool = False) -> Path:
     if not model_file.name.endswith(".model3.json") or not model_file.is_file():
         raise ValueError(f"找不到有效的模型文件：{model_file}")
     name = model_file.name.removesuffix(".model3.json")
@@ -23,7 +23,7 @@ def ensure_config(model_file: Path) -> Path:
         "Name": name,
         "ModelID": "",
         "FileReferences": {
-            "Icon": "icon.jpg" if (model_file.parent / "icon.jpg").is_file() else "",
+            "Icon": "icon.jpg" if existing_icon or (model_file.parent / "icon.jpg").is_file() else "",
             "Model": model_file.name,
             "IdleAnimation": "",
             "IdleAnimationWhenTrackingLost": "",

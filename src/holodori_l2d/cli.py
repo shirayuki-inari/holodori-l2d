@@ -21,14 +21,13 @@ from typing import TYPE_CHECKING
 import httpx
 
 from . import __version__
+from .export import check_destination, publish_export
 from .icon import card_thumbnail_name, save_icon, select_thumbnail
 from .master import APP_VERSION
-from .naming import (EXPORT_INFO, card_model_id, export_owner, model_id_from_input, read_export_info,
-                     same_export_owner, validate_name)
+from .naming import card_model_id, model_id_from_input, validate_name
 from .rebuild import rebuild
 from .util import (cache_dir, display_path, format_size, json_bytes, output_dir, report_item,
                    report_summary, status, summarize, use_utf8_stdio, write_atomic, write_zip)
-from .vtube import ensure_config
 
 if TYPE_CHECKING:
     from holodori_asset_tools.catalog import Catalog, Entry
@@ -214,22 +213,6 @@ def _download(cache_root: Path, catalog: Catalog, names: list[str]) -> dict[str,
     return paths
 
 
-def _remove_stale(folder: Path, files: list[str]) -> list[str]:
-    """Delete files that the previous export generated but this one did not."""
-    root = folder.resolve()
-    stale = sorted(set(read_export_info(folder).get("files", [])) - set(files))
-    for relative in stale:
-        path = (folder / relative).resolve()
-        if not path.is_relative_to(root) or not path.is_file():
-            continue
-        path.unlink()
-        for parent in path.parents:
-            if parent == root or any(parent.iterdir()):
-                break
-            parent.rmdir()
-    return stale
-
-
 def prefetch(models: list[tuple[str, str | None]], *, cache_root: Path | None = None,
              catalog_path: Path | None = None, motion_level: str | None = None,
              catalog_revision: int = 0, **_: object) -> None:
@@ -294,10 +277,7 @@ def prepare(
     destination = output_dir(output_root).resolve() / (output_name or f"live2d_{model_id}")
     owner = ((card_info or {}).get("export_id") or (card_info or {}).get("card_id")
              or (asset_id if card_model_id(asset_id) is not None else bundle))
-    previous_owner = export_owner(destination)
-    same_owner = same_export_owner(previous_owner, owner)
-    if previous_owner is not None and not same_owner and not force:
-        raise ValueError(f"输出目录属于其他导出（{previous_owner}），请换一个目录或使用 --force：{destination}")
+    check_destination(destination, owner, force=force)
     cache_root, catalog_file = _cache_paths(cache_root, catalog_path)
     notes = []
 
@@ -313,8 +293,11 @@ def prepare(
     thumbnails = [thumbnail] if thumbnail else []
     bundles = _download(cache_root, catalog, [bundle, *expressions, *motions, *thumbnails])
 
-    with tempfile.TemporaryDirectory(prefix="live2d-extract-", dir=cache_root) as temp:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with (tempfile.TemporaryDirectory(prefix="live2d-extract-", dir=cache_root) as temp,
+          tempfile.TemporaryDirectory(prefix=".holodori-export-", dir=destination.parent) as stage_dir):
         extracted = Path(temp)
+        staged = Path(stage_dir) / "model"
         to_extract = [bundle, *expressions, *thumbnails]
         for number, name in enumerate(to_extract, 1):
             status.update(f"提取资源 {number}/{len(to_extract)}")
@@ -326,21 +309,24 @@ def prepare(
         if missing:
             raise RuntimeError("表情包提取失败：" + ", ".join(missing))
         status.update("生成模型文件……" if not motions else f"生成模型文件并转换 {len(motions)} 个动作……")
-        summary = rebuild(model_dir, destination, motion_bundles=[bundles[name] for name in motions],
-                          force=force, model_name=model_name)
+        summary = rebuild(model_dir, staged, motion_bundles=[bundles[name] for name in motions],
+                          model_name=model_name)
+        files = summary.pop("files")
+        generated = files.copy()
         if thumbnail:
-            icon = save_icon(extracted / thumbnail, destination, force=force)
-            summary["icon"] = str(icon)
+            icon = save_icon(extracted / thumbnail, staged)
+            generated.append(icon.name)
+            summary["icon"] = str(destination / icon.name)
             summary["icon_asset"] = thumbnail
 
-    summary["vtube"] = str(ensure_config(Path(summary["model"])))
-    files = summary.pop("files")
-    removed = _remove_stale(destination, files) if same_owner else []
+        model = Path(summary["model"])
+        config, removed = publish_export(staged, destination, generated, model, {
+            **(card_info or {}), "asset_id": model_id, "export_id": owner, "files": files,
+        }, force=force)
+        summary["model"] = str(destination / model.name)
+        summary["vtube"] = str(config)
     if removed:
         summary["removed"] = removed
-    write_atomic(destination / EXPORT_INFO, json_bytes({
-        **(card_info or {}), "asset_id": model_id, "export_id": owner, "files": files,
-    }))
     summary["asset_id"] = model_id
     if output_name is not None:
         summary.update(card_id=card_id, output_name=output_name)
