@@ -19,7 +19,8 @@ import httpx
 from . import __version__
 from .icon import card_thumbnail_name, save_icon, select_thumbnail
 from .master import APP_VERSION
-from .naming import EXPORT_INFO, export_owner, model_id_from_input, read_export_info, validate_name
+from .naming import (EXPORT_INFO, card_model_id, export_owner, model_id_from_input, read_export_info,
+                     same_export_owner, validate_name)
 from .rebuild import rebuild
 from .util import (cache_dir, display_path, format_size, json_bytes, output_dir, report_item,
                    report_summary, status, summarize, use_utf8_stdio, write_atomic, write_zip)
@@ -258,9 +259,12 @@ def prepare(
     bundle = f"live2d_mdl_{model_id}"
     card_id = card_info.get("card_id") if card_info is not None else asset_id
     destination = output_dir(output_root).resolve() / (output_name or f"live2d_{model_id}")
-    if (card_info is not None and destination.exists()
-            and export_owner(destination) != (card_info.get("export_id") or card_info["card_id"])):
-        raise ValueError(f"输出目录不属于此卡牌，请换一个目录：{destination}")
+    owner = ((card_info or {}).get("export_id") or (card_info or {}).get("card_id")
+             or (asset_id if card_model_id(asset_id) is not None else bundle))
+    previous_owner = export_owner(destination)
+    same_owner = same_export_owner(previous_owner, owner)
+    if previous_owner is not None and not same_owner and not force:
+        raise ValueError(f"输出目录属于其他导出（{previous_owner}），请换一个目录或使用 --force：{destination}")
     cache_root, catalog = _cache_paths(cache_root, catalog_path)
     raw_bundles = cache_root / "raw" / "assetbundles"
     notes = []
@@ -291,15 +295,18 @@ def prepare(
         summary = rebuild(model_dir, destination, motion_bundles=[raw_bundles / name for name in motions],
                           force=force, model_name=model_name)
         if thumbnail:
-            summary["icon"] = str(save_icon(extracted / thumbnail, destination, force=force))
+            icon = save_icon(extracted / thumbnail, destination, force=force)
+            summary["icon"] = str(icon)
             summary["icon_asset"] = thumbnail
 
     summary["vtube"] = str(ensure_config(Path(summary["model"])))
     files = summary.pop("files")
-    removed = _remove_stale(destination, files)
+    removed = _remove_stale(destination, files) if same_owner else []
     if removed:
         summary["removed"] = removed
-    write_atomic(destination / EXPORT_INFO, json_bytes({**(card_info or {}), "files": files}))
+    write_atomic(destination / EXPORT_INFO, json_bytes({
+        **(card_info or {}), "asset_id": model_id, "export_id": owner, "files": files,
+    }))
     summary["asset_id"] = model_id
     if output_name is not None:
         summary.update(card_id=card_id, output_name=output_name)

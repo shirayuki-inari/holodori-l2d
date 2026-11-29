@@ -86,12 +86,26 @@ def read_export_info(folder: Path) -> dict:
 
 def export_owner(folder: Path) -> str | None:
     data = read_export_info(folder)
-    return data.get("export_id") or data.get("card_id")
+    for key in ("export_id", "card_id"):
+        if isinstance(owner := data.get(key), str) and owner:
+            return owner
+    if isinstance(asset_id := data.get("asset_id"), str) and MODEL_ID.fullmatch(asset_id):
+        return f"live2d_mdl_{asset_id}"
+    return None
+
+
+def same_export_owner(first: str | None, second: str) -> bool:
+    if first is None:
+        return False
+    return first == second or (
+        card_model_id(first) is not None and first.removeprefix("card-") == second.removeprefix("card-")
+    )
 
 
 def exported_keys(root: Path) -> set[str]:
     """Owners (card ID or resource name) of the exports already in ``root``."""
-    return {owner for path in list_names(root).values() if path.is_dir() and (owner := export_owner(path))}
+    owners = {owner for path in list_names(root).values() if path.is_dir() and (owner := export_owner(path))}
+    return owners | {"card-" + owner for owner in owners if CARD_ID.fullmatch(owner)}
 
 
 def export_key(row: dict) -> str:
@@ -118,7 +132,7 @@ def export_names(rows: list[dict], all_cards: list[dict], root: Path) -> list[tu
         for folder in candidates(base, identifier):
             key = folder.casefold()
             path = existing.get(key)
-            owned = path is not None and path.is_dir() and export_owner(path) == owner
+            owned = path is not None and path.is_dir() and same_export_owner(export_owner(path), owner)
             if key not in used and (owned or (path is None and key + ".zip" not in existing)):
                 folder = path.name if owned else folder
                 break

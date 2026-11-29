@@ -62,6 +62,8 @@ def test_prepare_offline_with_synthetic_assets(tmp_path, monkeypatch):
     vtube = json.loads(Path(result["vtube"]).read_text(encoding="utf-8"))
     assert vtube["FileReferences"]["Icon"] == "icon.jpg" and (out / "icon.jpg").is_file()
     info = json.loads((out / ".holodori-model.json").read_text(encoding="utf-8"))
+    assert info["asset_id"] == "04016-uniq-0079-00"
+    assert info["export_id"] == card_id
     assert f"{title}.model3.json" in info["files"]
     assert f"{title}.vtube.json" not in info["files"]  # User settings are never cleaned up.
     with zipfile.ZipFile(result["zip"]) as archive:
@@ -116,3 +118,23 @@ def test_fetch_bundles_downloads_in_process_with_retry(tmp_path, monkeypatch):
         cli._fetch_bundles(tmp_path / "catalog.json", ["bundle_broken", "not_in_catalog"], raw)
     assert attempts.count("bundle_broken") == 3
     assert not (raw / "bundle_broken").exists()
+
+
+def test_prepare_rejects_directory_owned_by_another_export(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli.importlib.util, "find_spec", lambda name: object())
+    destination = tmp_path / "shared"
+    destination.mkdir()
+    record = destination / ".holodori-model.json"
+    original = json.dumps({"card_id": "card-04016-5-uniq-0079-00", "files": ["model.moc3"]})
+    record.write_text(original, encoding="utf-8")
+    (destination / "model.moc3").write_bytes(b"original")
+
+    def unexpected_catalog(*args, **kwargs):
+        pytest.fail("An ownership conflict must be reported before looking up assets")
+
+    monkeypatch.setattr(cli, "_load_catalog", unexpected_catalog)
+    with pytest.raises(ValueError, match="输出目录属于其他导出"):
+        cli.prepare("00009-nrml-0009-00", output_name="shared", output_root=tmp_path)
+
+    assert record.read_text(encoding="utf-8") == original
+    assert (destination / "model.moc3").read_bytes() == b"original"
