@@ -22,7 +22,7 @@ classifiers = [
 
 [project.optional-dependencies]
 assets = [
-  "holodori-asset-tools @ https://github.com/HolodoriDB/holodori-asset-tools/archive/13f150fe9dfbd367be53e5ea1c0a4ceb258b74f2.zip",
+  "holodori-asset-tools @ https://github.com/HolodoriDB/holodori-asset-tools/archive/13f150fe9dfbd367be53e5ea1c0a4ceb258b74f2.zip#sha256=76b33624bc2e02f1abf80cb711d0f720e281926a2f130171df8be1c48a235dce",
   "Pillow>=10",
 ]
 test = ["pytest>=8,<10", "Pillow>=10"]
@@ -41,3 +41,6 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B905"]
