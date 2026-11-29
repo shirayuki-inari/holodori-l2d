@@ -52,7 +52,7 @@ def _truncate(text: str, size: int) -> str:
 
 
 def card_filename(name: str) -> str:
-    replacements = dict(zip('<>:"/\\|?*', '＜＞：＂／＼｜？＊'))
+    replacements = dict(zip('<>:"/\\|?*', '＜＞：＂／＼｜？＊', strict=True))
     name = "".join(replacements.get(c, c) for c in unicodedata.normalize("NFC", name)
                    if unicodedata.category(c)[0] != "C")
     # Leave room for extensions and disambiguation, on UTF-8 and Windows filesystems.
@@ -129,12 +129,12 @@ def export_names(rows: list[dict], all_cards: list[dict], root: Path) -> list[tu
         elif titles[title.casefold()] > 1:
             who = card_filename(row.get("character") or row["character_id"])
             base = f"{title}（{_truncate(who, 60)}）"
-        for folder in candidates(base, identifier):
-            key = folder.casefold()
+        for candidate in candidates(base, identifier):
+            key = candidate.casefold()
             path = existing.get(key)
             owned = path is not None and path.is_dir() and same_export_owner(export_owner(path), owner)
             if key not in used and (owned or (path is None and key + ".zip" not in existing)):
-                folder = path.name if owned else folder
+                folder = path.name if owned else candidate
                 break
         validate_name(folder)
         used.add(folder.casefold())

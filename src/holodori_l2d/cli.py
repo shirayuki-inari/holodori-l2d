@@ -32,6 +32,12 @@ from .util import (cache_dir, display_path, format_size, json_bytes, output_dir,
 if TYPE_CHECKING:
     from holodori_asset_tools.catalog import Catalog, Entry
 
+MOTION_LEVEL = re.compile(r"lv[0-9]{2}")
+
+
+class BundleIntegrityError(ValueError):
+    """The response does not match the asset catalog."""
+
 
 def _is_id(value: str) -> bool:
     try:
@@ -68,21 +74,26 @@ def _fetch_bundles(jobs: list[tuple[Entry, Path]], *, workers: int = 8) -> None:
                         data.extend(chunk)
                         with lock:
                             received += len(chunk)
+                        if entry.size > 0 and len(data) > entry.size:
+                            raise BundleIntegrityError(f"资源大小超过预期的 {entry.size} 字节")
                 if entry.size > 0 and len(data) != entry.size:
-                    raise ValueError(f"资源大小不符（应为 {entry.size}，实际 {len(data)}）")
+                    raise BundleIntegrityError(f"资源大小不符（应为 {entry.size}，实际 {len(data)}）")
+                if not data:
+                    raise BundleIntegrityError("资源响应为空")
                 # The upstream library does not specify whether the catalog hash is
                 # for the downloaded bundle or its decrypted counterpart.
-                matches_raw = entry.md5 and hashlib.md5(data, usedforsecurity=False).hexdigest() == entry.md5.lower()
+                expected_md5 = entry.md5.lower()
+                matches_raw = expected_md5 and hashlib.md5(data, usedforsecurity=False).hexdigest() == expected_md5
                 decoded = crypto.decrypt(bytes(data), entry.name)
-                if entry.md5 and not matches_raw:
-                    if hashlib.md5(decoded, usedforsecurity=False).hexdigest() != entry.md5.lower():
-                        raise ValueError("资源 MD5 校验失败")
-            except (httpx.TransportError, httpx.HTTPStatusError, ValueError) as failure:
+                if (expected_md5 and not matches_raw
+                        and hashlib.md5(decoded, usedforsecurity=False).hexdigest() != expected_md5):
+                    raise BundleIntegrityError("资源 MD5 校验失败")
+            except (httpx.TransportError, httpx.HTTPStatusError, BundleIntegrityError) as failure:
                 with lock:
                     received -= len(data)
                 retryable = not isinstance(failure, httpx.HTTPStatusError) or failure.response.status_code >= 500
                 if not retryable or attempt == 2:
-                    raise RuntimeError(f"{entry.name}：{failure}") from failure
+                    raise RuntimeError(str(failure)) from failure
                 time.sleep(0.2 * 2**attempt)
                 continue
             write_atomic(destination, decoded)
@@ -104,7 +115,8 @@ def _fetch_bundles(jobs: list[tuple[Entry, Path]], *, workers: int = 8) -> None:
             pool.shutdown(wait=False, cancel_futures=True)
             raise
         pool.shutdown()
-    errors = [str(future.exception()) for future in futures if future.exception()]
+    errors = [f"{entry.name}：{error}" for (entry, _), future in zip(jobs, futures, strict=True)
+              if (error := future.exception()) is not None]
     if errors:
         raise RuntimeError("下载失败：" + "；".join(errors[:3]) + ("……" if len(errors) > 3 else ""))
 
@@ -126,12 +138,15 @@ def _load_catalog(catalog: Path, wanted: list[str], *, refreshable: bool,
                   min_revision: int = 0, refresh: bool = False) -> Catalog:
     from holodori_asset_tools import catalog as upstream_catalog
 
-    cached = upstream_catalog.Catalog.load(catalog) if catalog.exists() or not refreshable else None
     if not refreshable:
+        return upstream_catalog.Catalog.load(catalog)
+    try:
+        cached = upstream_catalog.Catalog.load(catalog)
+    except (FileNotFoundError, ValueError, TypeError, KeyError, AttributeError):
+        cached = None
+    if (cached is not None and not refresh and cached.revisionId >= min_revision
+            and set(wanted) <= {entry.name for entry in cached.assetBundles}):
         return cached
-    if cached is not None and not refresh and cached.revisionId >= min_revision:
-        if set(wanted) <= {entry.name for entry in cached.assetBundles}:
-            return cached
 
     status.update("更新游戏资源索引……")
     updated = upstream_catalog.fetch()
@@ -199,7 +214,7 @@ def _download(cache_root: Path, catalog: Catalog, names: list[str]) -> dict[str,
         entry = entries[name]
         # Isolate revisions so a concurrent download cannot replace the file we are using.
         # When no content hash is available, the catalog revision also identifies the file.
-        identity = (entry.objectName, entry.size, entry.md5.lower() or catalog.revisionId)
+        identity = (entry.size, entry.md5.lower() or (catalog.revisionId, entry.objectName, entry.url))
         version = hashlib.sha256(json_bytes(identity)).hexdigest()
         path = cache_root / "raw" / "assetbundles" / version / name
         paths[name] = path
@@ -221,6 +236,8 @@ def prefetch(models: list[tuple[str, str | None]], *, cache_root: Path | None = 
     ``models`` holds (asset ID, card ID) pairs. Failures are only reported here:
     each model's ``prepare`` retries what is still missing and records the error.
     """
+    if motion_level is not None and not MOTION_LEVEL.fullmatch(motion_level):
+        raise ValueError("动作等级应为 lv05 这样的格式")
     if len(models) < 2 or importlib.util.find_spec("holodori_asset_tools") is None:
         return
     try:
@@ -263,8 +280,8 @@ def prepare(
     Motions are experimental and exported only when ``motion_level`` (e.g. "lv05") is given.
     """
     if importlib.util.find_spec("holodori_asset_tools") is None:
-        raise RuntimeError('请先运行：python -m pip install ".[assets]"')
-    if motion_level is not None and not re.fullmatch(r"lv\d{2}", motion_level):
+        raise RuntimeError("缺少资源依赖 holodori_asset_tools，请按 README 的安装命令安装 [assets]。")
+    if motion_level is not None and not MOTION_LEVEL.fullmatch(motion_level):
         raise ValueError("动作等级应为 lv05 这样的格式")
     if output_name is not None:
         _batch_entry(asset_id, output_name)
@@ -309,8 +326,11 @@ def prepare(
         if missing:
             raise RuntimeError("表情包提取失败：" + ", ".join(missing))
         status.update("生成模型文件……" if not motions else f"生成模型文件并转换 {len(motions)} 个动作……")
-        summary = rebuild(model_dir, staged, motion_bundles=[bundles[name] for name in motions],
-                          model_name=model_name)
+        try:
+            summary = rebuild(model_dir, staged, motion_bundles=[bundles[name] for name in motions],
+                              model_name=model_name)
+        except (KeyError, TypeError, OverflowError) as error:
+            raise ValueError(f"模型资源格式无效：{bundle}（{error}）") from error
         files = summary.pop("files")
         generated = files.copy()
         if thumbnail:
@@ -356,7 +376,7 @@ def prepare_batch(batch_file: Path, *, make_zip: bool = False, **options: object
     used_names = set()
     for position, (line_number, line) in enumerate(entries, 1):
         fields = line.split(maxsplit=1)
-        item: dict = {"line": line_number, **dict(zip(("card_id", "output_name"), fields))}
+        item: dict = {"line": line_number, **dict(zip(("card_id", "output_name"), fields, strict=False))}
         label = f"[{position}/{len(entries)}] 第 {line_number} 行 {fields[-1]}"
         with status.scope(label):
             try:
@@ -424,8 +444,11 @@ def main() -> None:
         parser.error("--batch 与单项 ID 不能同时使用")
     if args.pack_character is not None and (args.batch is not None or args.asset_id is not None):
         parser.error("--pack-character 不能与搜索词或 --batch 同时使用")
-    if args.motion_level is not None and not args.experimental_motions:
-        parser.error("--motion-level 需要配合 --experimental-motions 使用")
+    if args.motion_level is not None:
+        if not args.experimental_motions:
+            parser.error("--motion-level 需要配合 --experimental-motions 使用")
+        if not MOTION_LEVEL.fullmatch(args.motion_level):
+            parser.error("--motion-level 应为 lv05 这样的格式")
     options = dict(
         output_root=args.output_root,
         cache_root=args.cache_root,
@@ -463,9 +486,11 @@ def main() -> None:
     except (KeyboardInterrupt, EOFError):
         status.print("\n已取消。")
         return
-    except ImportError:
+    except ModuleNotFoundError as error:
+        if error.name not in {"holodori_asset_tools", "UnityPy", "PIL", "cricodecs", "fmod_toolkit", "pyfmodex"}:
+            raise
         status.clear()
-        parser.exit(1, '请先安装依赖：python -m pip install -e ".[assets]"\n')
+        parser.exit(1, f"缺少资源依赖 {error.name}，请按 README 的安装命令安装 [assets]。\n")
     except (ValueError, RuntimeError, OSError, httpx.HTTPError) as error:
         status.clear()
         parser.exit(1, f"错误：{error}\n")

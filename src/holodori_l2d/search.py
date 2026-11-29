@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import master
 from .naming import card_model_id
-from .util import cache_dir, json_bytes, use_utf8_stdio, write_atomic
+from .util import cache_dir, json_bytes, status, use_utf8_stdio, write_atomic
 
 
 SCHEMAS = {
@@ -110,9 +110,12 @@ def load_index(cache_root: Path, *, language: str = "chs", refresh: bool = False
     cached = {}
     if path.exists() and not refresh:
         try:
-            cached = json.loads(path.read_text(encoding="utf-8"))
-        except ValueError:
-            pass
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            value = None
+        if (isinstance(value, dict) and isinstance(value.get("schema_version"), int)
+                and isinstance(value.get("cards"), list)):
+            cached = value
         if cached.get("language") != language:
             cached = {}
         elif cached.get("schema_version") == SCHEMA_VERSION:
@@ -130,7 +133,7 @@ def load_index(cache_root: Path, *, language: str = "chs", refresh: bool = False
 def _fetch_index(path: Path, cache_root: Path, language: str, app_version: str) -> dict:
     import httpx
 
-    manifest = master.fetch_master(language, app_version)
+    manifest = master.fetch_master(language, app_version, version_cache=cache_root / "app-version.txt")
     packs = {label: label + "_" + LANGUAGES[language] if label.startswith("Lang") else label
              for label in TABLES}
     missing = set(packs.values()) - manifest["packs"].keys()
@@ -144,8 +147,11 @@ def _fetch_index(path: Path, cache_root: Path, language: str, app_version: str) 
         }
         revision, models = master.fetch_models(client)
     rows = join_cards(tables, models)
-    if not rows or any(row["name"] is None for row in rows):
-        raise ValueError("卡牌名称表为空或有缺失，未更新缓存")
+    if not any(row["name"] for row in rows):
+        raise ValueError("卡牌名称表为空，未更新缓存")
+    for row in rows:
+        if row["name"] is None:
+            row["name"] = row["card_id"]
     data = {
         "schema_version": SCHEMA_VERSION, "language": language,
         "master_version": manifest["version"], "catalog_revision": revision,
@@ -196,7 +202,8 @@ def main() -> None:
     try:
         if not normalize(args.query):
             raise ValueError("搜索词不能为空")  # Fail before any network access.
-        index = load_index(args.cache_root, language=args.lang, refresh=args.refresh, app_version=args.app_version)
+        with status.scope(""):
+            index = load_index(args.cache_root, language=args.lang, refresh=args.refresh, app_version=args.app_version)
         results = search_cards(index, args.query, args.character)
     except ImportError:
         parser.exit(1, '缺少查询依赖，请运行：python -m pip install -e .\n')

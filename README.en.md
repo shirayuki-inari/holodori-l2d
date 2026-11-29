@@ -65,7 +65,7 @@ holodori-l2d-search "宝物"                         # Search only, print JSON
 
 Press **P** in the list, or use `--pack-character`, to export **every** model the character has in the asset catalog (including costume models without a card) into `output/<character name>.zip`. Each model gets its own folder in the ZIP, and `holodori-character.json` lists the contents.
 
-The ZIP is created or updated only when every model exports successfully; on failure the previous ZIP is kept. If a ZIP with the same name was not created by this tool, the new one gets the character number appended.
+The ZIP is created after every model exports successfully. Updating an existing character pack also requires `--force`. If a ZIP with the same name was not created by this tool, the new one gets the character number appended.
 
 ### Download by ID
 

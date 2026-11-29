@@ -119,13 +119,21 @@ def test_streamed_curve_round_trips_to_bezier(tmp_path, monkeypatch):
         SimpleNamespace(type=SimpleNamespace(name="AnimationClip"), read_typetree=lambda: clip),
         SimpleNamespace(type=SimpleNamespace(name="MonoBehaviour"), read_typetree=lambda: definition),
     ]
-    monkeypatch.setitem(sys.modules, "UnityPy", SimpleNamespace(
-        config=SimpleNamespace(FALLBACK_UNITY_VERSION=None), load=lambda _: SimpleNamespace(objects=objects)))
+    config = SimpleNamespace(FALLBACK_UNITY_VERSION="installed")
+
+    def load(_payload):
+        assert config.FALLBACK_UNITY_VERSION == "synthetic target"
+        return SimpleNamespace(objects=objects)
+
+    monkeypatch.setitem(sys.modules, "UnityPy", SimpleNamespace(config=config, load=load))
+    monkeypatch.setitem(sys.modules, "holodori_asset_tools.entrypoint.extract",
+                        SimpleNamespace(UNITY_VERSION="synthetic target"))
     monkeypatch.setitem(sys.modules, "holodori_asset_tools", SimpleNamespace(
         crypto=SimpleNamespace(decrypt=lambda data, name: data)))
     bundle = tmp_path / "bundle"
     bundle.write_bytes(b"synthetic")
     name, motion = _motion_json(bundle)
+    assert config.FALLBACK_UNITY_VERSION == "installed"
     assert name == "synthetic"
     assert motion["Meta"]["TotalSegmentCount"] == 1
     assert motion["Meta"]["TotalPointCount"] == 4
@@ -141,3 +149,14 @@ def test_streamed_curve_round_trips_to_bezier(tmp_path, monkeypatch):
         t = 2 * u
         assert bezier(u, t0, t1, t2, t3) == pytest.approx(t, abs=1e-5)
         assert bezier(u, v0, v1, v2, v3) == pytest.approx(2*t**3 - t**2 + 3*t + 4, abs=1e-5)
+
+
+def test_duplicate_motion_names_get_distinct_files(monkeypatch):
+    from holodori_l2d import rebuild as module
+
+    monkeypatch.setattr(module, "_convert_motion", lambda bundle: ("live2d_mot_idle-01", {"bundle": bundle}))
+    written = {}
+    groups = module._write_motions(["first", "second"], written.__setitem__)
+    files = [item["File"] for item in groups["Idle"]]
+    assert files == ["motions/live2d_mot_idle-01.motion3.json", "motions/live2d_mot_idle-01-2.motion3.json"]
+    assert [written[file]["bundle"] for file in files] == ["first", "second"]

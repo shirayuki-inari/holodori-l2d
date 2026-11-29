@@ -57,8 +57,11 @@ def _archive_path(root: Path, character_id: str, name: str) -> Path:
 
 
 def make_character_zip(root: Path, character_id: str, name: str,
-                       results: list[dict], index: dict) -> Path:
+                       results: list[dict], index: dict, *, force: bool = False) -> Path:
     root.mkdir(parents=True, exist_ok=True)
+    destination = _archive_path(root, character_id, name)
+    if destination.exists() and not force:
+        return destination
     folders = [Path(item["result"]["output_dir"]) for item in results]
     if len({p.name.casefold() for p in folders}) != len(folders):
         raise ValueError("角色整包内的模型目录名重复")
@@ -69,9 +72,9 @@ def make_character_zip(root: Path, character_id: str, name: str,
         "type": PACK_TYPE, "character_id": character_id, "character": name,
         "master_version": index.get("master_version"), "catalog_revision": index.get("catalog_revision"),
         "models": [{"name": item["name"], "model_id": item["result"]["asset_id"], "folder": folder.name}
-                   for item, folder in zip(results, folders)],
+                   for item, folder in zip(results, folders, strict=True)],
     }
-    return write_zip(_archive_path(root, character_id, name), folders, {MANIFEST: json_bytes(manifest)})
+    return write_zip(destination, folders, {MANIFEST: json_bytes(manifest)})
 
 
 def character_models(index: dict, character_id: str) -> list[dict]:
@@ -95,7 +98,7 @@ def download_character(character_id: str, index: dict, **options) -> dict:
         return result
     status.update("打包角色 ZIP……")
     archive = make_character_zip(output_dir(options.get("output_root")), character_id, name,
-                                 result["results"], index)
+                                 result["results"], index, force=bool(options.get("force")))
     result["zip"] = str(archive)
     status.print(f"角色整包：{display_path(archive)}")
     return result

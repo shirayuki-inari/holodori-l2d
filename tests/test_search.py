@@ -56,3 +56,22 @@ def test_search_keeps_duplicates_filters_and_normalizes(tables):
     assert search.search_cards(index, "不存在") == []
     with pytest.raises(ValueError, match="不能为空"):
         search.search_cards(index, "  ")
+
+
+def test_refresh_replaces_invalid_cache_and_keeps_cards_missing_translation(tmp_path, monkeypatch, tables):
+    path = tmp_path / "cards-chs.json"
+    path.write_text("[]", encoding="utf-8")
+    tables["LangCard"].pop()
+    packs = {name: name.removesuffix("_Chs") for name in (
+        "Card", "Costume", "Character", "LangCard_Chs", "LangCharacter_Chs", "LangCostume_Chs",
+    )}
+    monkeypatch.setattr(search.master, "fetch_master",
+                        lambda *args, **kwargs: {"version": "test", "packs": packs})
+    monkeypatch.setattr(search.master, "read_table", lambda client, table, *args: tables[table])
+    monkeypatch.setattr(search.master, "fetch_models", lambda client: (4, {"live2d_mdl_00001-nrml-0099-00"}))
+
+    index = search.load_index(tmp_path)
+    assert index["catalog_revision"] == 4
+    assert index["cards"][-1]["name"] == "card-d"
+    assert index["models"][-1]["card_id"] == "card-d"
+    assert search.load_index(tmp_path) == index

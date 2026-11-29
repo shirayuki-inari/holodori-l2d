@@ -55,7 +55,8 @@ def test_pack_avoids_unrelated_zip_and_is_atomic(tmp_path, index, prepare, monke
         raise OSError("disk full")
 
     monkeypatch.setattr(zipfile.ZipFile, "write", fail)
+    assert character_pack.download_character("chr-00001", index, output_root=tmp_path)["zip"] == result["zip"]
     with pytest.raises(OSError, match="disk full"):
-        character_pack.download_character("chr-00001", index, output_root=tmp_path)
+        character_pack.download_character("chr-00001", index, output_root=tmp_path, force=True)
     assert Path(result["zip"]).read_bytes() == original
     assert not list(tmp_path.glob(".holodori-*"))

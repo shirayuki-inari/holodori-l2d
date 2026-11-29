@@ -79,6 +79,7 @@ def test_prepare_offline_with_synthetic_assets(tmp_path, monkeypatch, asset_tool
     monkeypatch.setattr(cli, "_extract_bundle", fake_extract)
     options = dict(output_name=folder_name, model_name=title,
                    output_root=tmp_path / "output", cache_root=cache)
+
     def fail_icon(*args, **kwargs):
         raise OSError("cannot convert icon")
 
@@ -270,3 +271,32 @@ def test_publication_rolls_back_when_replacing_files_fails(tmp_path, monkeypatch
     assert (destination / "old.png").read_bytes() == b"stale"
     assert (destination / "model.moc3").read_bytes() == b"original"
     assert sorted(path.name for path in destination.iterdir()) == [record.name, "model.moc3", "old.png"]
+
+
+def test_cli_rejects_invalid_motion_level_before_dispatch(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", [
+        "holodori-l2d", "--batch", "missing.txt", "--experimental-motions", "--motion-level", ".*",
+    ])
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 2
+    assert "--motion-level 应为 lv05" in capsys.readouterr().err
+
+
+def test_force_takes_ownership_without_using_foreign_cleanup_record(tmp_path):
+    destination = tmp_path / "export"
+    destination.mkdir()
+    (destination / ".holodori-model.json").write_text(
+        '{"export_id": "previous", "files": ["foreign.moc3"]}', encoding="utf-8")
+    (destination / "foreign.moc3").write_bytes(b"preserve")
+    staged = tmp_path / "stage" / "model"
+    staged.mkdir(parents=True)
+    model = staged / "model.model3.json"
+    model.write_text("{}", encoding="utf-8")
+    files = [model.name]
+
+    _, removed = export.publish_export(staged, destination, files, model, {"export_id": "next", "files": files},
+                                       force=True)
+    assert removed == []
+    assert (destination / "foreign.moc3").read_bytes() == b"preserve"
+    assert export_owner(destination) == "next"

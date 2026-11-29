@@ -127,7 +127,7 @@ def download_cards(rows: list[dict], index: dict, *, make_zip: bool = False, **o
     prefetch([(row["resource_name"], row["card_id"]) for row in rows if downloadable(row)], **options)
     names = export_names(rows, search.browse_rows(index), root)
     results = []
-    for number, (row, (folder, title)) in enumerate(zip(rows, names), 1):
+    for number, (row, (folder, title)) in enumerate(zip(rows, names, strict=True), 1):
         label = f"[{number}/{len(rows)}] {row['name']} · {character_label(row)}"
         item = {"card_id": row["card_id"], "name": row["name"]}
         with status.scope(label):

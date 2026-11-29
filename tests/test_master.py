@@ -247,3 +247,22 @@ def test_reads_protobuf_rows_from_sqlite_and_checks_ids(tmp_path, monkeypatch):
         blob = path.read_bytes()
         with pytest.raises(ValueError, match="ID 不符"):
             master.read_table(client, pack, {1: "id", 1000: "text"}, tmp_path / "cache")
+
+
+def test_auto_reuses_last_working_store_version(tmp_path, monkeypatch):
+    calls = []
+
+    def request(language, version):
+        calls.append(version)
+        if version == master.BUNDLED_APP_VERSION:
+            raise master.MasterRequestError("200", "3", "OUTDATED_APP")
+        return b"frame"
+
+    monkeypatch.setattr(master, "_master_request", request)
+    monkeypatch.setattr(master, "_google_play_version", lambda client: "9.8.7")
+    cache = tmp_path / "app-version.txt"
+    assert master._versioned_master_request("chs", "auto", version_cache=cache) == b"frame"
+    assert cache.read_text(encoding="utf-8").strip() == "9.8.7"
+    monkeypatch.setattr(master, "_google_play_version", lambda client: pytest.fail("Unexpected store lookup"))
+    assert master._versioned_master_request("chs", "auto", version_cache=cache) == b"frame"
+    assert calls == [master.BUNDLED_APP_VERSION, "9.8.7", "9.8.7"]

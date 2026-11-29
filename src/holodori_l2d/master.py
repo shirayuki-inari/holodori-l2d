@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import logging
 import re
 import socket
 import sqlite3
@@ -19,7 +18,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import unquote
 
-from .util import write_atomic
+from .util import status, write_atomic
 
 
 HOST = "us.game-hololive-dreams.com"
@@ -76,12 +75,18 @@ def _app_store_version(client) -> str:
     raise ValueError("App Store 未返回国际服客户端版本")
 
 
-def _versioned_master_request(language: str, app_version: str) -> bytes:
+def _versioned_master_request(language: str, app_version: str, *, version_cache: Path | None = None) -> bytes:
     if app_version != "auto":
         # An explicit override must be honored, including outdated versions.
         return _master_request(language, _validated_version(app_version))
+    current = BUNDLED_APP_VERSION
+    if version_cache is not None:
+        try:
+            current = _validated_version(version_cache.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            pass
     try:
-        return _master_request(language, BUNDLED_APP_VERSION)
+        return _master_request(language, current)
     except MasterRequestError as error:
         if not error.outdated:
             raise
@@ -89,10 +94,8 @@ def _versioned_master_request(language: str, app_version: str) -> bytes:
 
     import httpx
 
-    logging.getLogger(__name__).warning(
-        "游戏客户端版本 %s 已过期，正在从官方商店查询新版本……", BUNDLED_APP_VERSION,
-    )
-    tried = {BUNDLED_APP_VERSION}
+    status.update(f"游戏客户端版本 {current} 已过期，正在从官方商店查询新版本……")
+    tried = {current}
     failures = []
     with httpx.Client(timeout=20, follow_redirects=True) as client:
         for source, lookup in (("Google Play", _google_play_version), ("App Store", _app_store_version)):
@@ -106,11 +109,18 @@ def _versioned_master_request(language: str, app_version: str) -> bytes:
                 continue
             tried.add(version)
             try:
-                return _master_request(language, version)
+                response = _master_request(language, version)
             except MasterRequestError as error:
                 if not error.outdated:
                     raise
                 failures.append(f"{source} 版本 {version}：OUTDATED_APP")
+                continue
+            if version_cache is not None:
+                try:
+                    write_atomic(version_cache, (version + "\n").encode("utf-8"))
+                except OSError:
+                    pass  # The optional version hint must not prevent a successful refresh.
+            return response
     raise RuntimeError(
         "自动获取可用客户端版本失败；可用 --app-version <当前游戏版本> 手动指定。"
         + "；".join(failures)
@@ -250,8 +260,8 @@ def _master_request(language: str, app_version: str) -> bytes:
     return bytes(response)
 
 
-def fetch_master(language: str, app_version: str = APP_VERSION) -> dict:
-    plain = _master_payload(_versioned_master_request(language, app_version))
+def fetch_master(language: str, app_version: str = APP_VERSION, *, version_cache: Path | None = None) -> dict:
+    plain = _master_payload(_versioned_master_request(language, app_version, version_cache=version_cache))
     manifest = {"version": "", "packs": {}}
     schema = {1: "type", 2: "file_name", 4: "crypto_key", 5: "download_url"}
     for number, wire, value in fields(plain):

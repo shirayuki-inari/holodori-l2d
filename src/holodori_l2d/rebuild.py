@@ -15,6 +15,7 @@ import struct
 import warnings
 import zlib
 from decimal import Decimal
+from itertools import pairwise
 from pathlib import Path
 
 from .naming import validate_name
@@ -115,12 +116,19 @@ def _physics_json(rig: dict) -> dict:
 
 def _streamed_frames(words: list[int]) -> list[tuple[float, dict[int, tuple[float, tuple[float, ...]]]]]:
     """Read Unity's streamed keyframes from their little-endian uint32 words."""
-    raw = struct.pack(f"<{len(words)}I", *words)
+    try:
+        raw = struct.pack(f"<{len(words)}I", *words)
+    except struct.error as error:
+        raise ValueError("动作流数据应为无符号 32 位整数") from error
     position = 0
     frames = []
     while position < len(raw):
+        if len(raw) - position < 8:
+            raise ValueError("动作流关键帧头不完整")
         time, count = struct.unpack_from("<fi", raw, position)
         position += 8
+        if not 0 <= count <= (len(raw) - position) // 20:
+            raise ValueError("动作流关键帧数量无效")
         keys = {}
         for _ in range(count):
             index, *coefficients = struct.unpack_from("<iffff", raw, position)
@@ -135,11 +143,17 @@ def _motion_json(bundle_path: Path) -> tuple[str, dict]:
     """Convert a Unity Cubism AnimationClip's parameter curves to motion3.json."""
     import UnityPy
     from holodori_asset_tools import crypto
+    from holodori_asset_tools.entrypoint.extract import UNITY_VERSION
 
-    UnityPy.config.FALLBACK_UNITY_VERSION = "6000.3.15f1"
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        env = UnityPy.load(crypto.decrypt(bundle_path.read_bytes(), bundle_path.name))
+    payload = crypto.decrypt(bundle_path.read_bytes(), bundle_path.name)
+    previous_version = UnityPy.config.FALLBACK_UNITY_VERSION
+    try:
+        UnityPy.config.FALLBACK_UNITY_VERSION = UNITY_VERSION
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            env = UnityPy.load(payload)
+    finally:
+        UnityPy.config.FALLBACK_UNITY_VERSION = previous_version
     clip = next((obj.read_typetree() for obj in env.objects if obj.type.name == "AnimationClip"), None)
     define = next(
         (
@@ -199,12 +213,12 @@ def _motion_json(bundle_path: Path) -> tuple[str, dict]:
         name = path_to_name.get(bindings[index]["path"])
         if name is None:
             raise ValueError(f"找不到动作参数名：{bundle_path.name} / {index}")
-        keyframes = sorted((k for k in keyframes if 0 <= k[0] <= duration + 0.001), key=lambda k: k[0])
-        if not keyframes:
+        keys = sorted((k for k in keyframes if 0 <= k[0] <= duration + 0.001), key=lambda k: k[0])
+        if not keys:
             continue
-        segments: list[float | int] = [keyframes[0][0], keyframes[0][1]]
+        segments: list[float | int] = [keys[0][0], keys[0][1]]
         point_count += 1
-        for left, right in zip(keyframes, keyframes[1:]):
+        for left, right in pairwise(keys):
             t0, v0, coeff = left
             t1, v1, _ = right
             dt = t1 - t0
@@ -287,11 +301,18 @@ def _write_expressions(model_dir: Path, char_id: str, write_json) -> tuple[list[
 def _write_motions(bundles, write_json) -> dict[str, list[dict]]:
     """Convert motion bundles, grouped as Idle or by their motion-name prefix."""
     motions: dict[str, list[dict]] = {}
+    used_names = set()
     for bundle in bundles:
         name, motion = _convert_motion(bundle)
         if not re.fullmatch(r"[\w.-]+", name):
             raise ValueError(f"不安全的动作文件名：{name!r}")
-        file = f"motions/{name}.motion3.json"
+        stem = name
+        suffix = 2
+        while stem.casefold() in used_names:
+            stem = f"{name}-{suffix}"
+            suffix += 1
+        used_names.add(stem.casefold())
+        file = f"motions/{stem}.motion3.json"
         write_json(file, motion)
         group = "Idle" if "_idle-" in name else name.removeprefix("live2d_mot_").split("-", 1)[0].capitalize()
         motions.setdefault(group, []).append({"File": file, "FadeInTime": 0.5, "FadeOutTime": 0.5})
@@ -323,22 +344,31 @@ def rebuild(
     def write_json(relative: str, value: object) -> None:
         write(relative, _cubism_json_bytes(value))
 
-    model_source = None
+    moc = None
     rig = None
     for path in model_dir.glob("*.json"):
         data = json.loads(path.read_text(encoding="utf-8"))
-        if "_bytes" in data and data["_bytes"][:4] == list(b"MOC3"):
-            if model_source is not None:
+        if not isinstance(data, dict):
+            continue
+        raw = data.get("_bytes")
+        if isinstance(raw, list) and raw[:4] == list(b"MOC3"):
+            if moc is not None:
                 raise ValueError("模型包内发现多个 MOC3，无法自动选择")
-            model_source = data
+            moc = bytes(raw)
+            if model_name is None:
+                model_name = data["m_Name"]
         if "_rig" in data:
+            if not isinstance(data["_rig"], dict):
+                raise ValueError(f"模型物理配置无效：{path.name}")
+            if rig is not None:
+                raise ValueError("模型包内发现多个物理配置，无法自动选择")
             rig = data["_rig"]
-    if model_source is None:
+        del data, raw
+    if moc is None:
         raise ValueError("模型包内未找到 MOC3 数据")
-    model_name = model_source["m_Name"] if model_name is None else model_name
     validate_name(model_name)
     moc_name = model_name + ".moc3"
-    write(moc_name, bytes(model_source["_bytes"]))
+    write(moc_name, moc)
 
     textures = sorted(model_dir.glob("*.png"))
     if not textures:
