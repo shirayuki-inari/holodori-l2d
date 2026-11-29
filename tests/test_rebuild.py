@@ -42,3 +42,94 @@ def test_rebuild_keeps_texture_bytes_and_expressions(tmp_path):
     with pytest.raises(ValueError, match="--force"):
         (model_dir / "texture.png").write_bytes(b"changed")
         rebuild(model_dir, out)
+
+
+def test_physics_converts_forces_and_output_scales():
+    from holodori_l2d.rebuild import _physics_json
+
+    output = {
+        "DestinationId": "ParamOut", "ParticleIndex": 1, "Weight": 50,
+        "IsInverted": 1, "AngleScale": 2, "TranslationScale": {"x": 3, "y": 4},
+    }
+    rig = {
+        "Gravity": {"x": 4.371139e-8, "y": -1.0}, "Wind": {"x": 0.25, "y": 0.0}, "Fps": 60,
+        "SubRigs": [{
+            "Name": "Hair", "Input": [],
+            "Output": [{**output, "SourceComponent": component} for component in range(3)],
+            "Particles": [{
+                "InitialPosition": {"x": 1, "y": 2}, "Mobility": 0.5, "Delay": 0.2,
+                "Acceleration": 1, "Radius": 4,
+            }],
+            "Normalization": {"Position": {"Minimum": -1, "Maximum": 1, "Default": 0}},
+        }],
+    }
+    physics = _physics_json(rig)
+    assert physics["Meta"]["EffectiveForces"] == {
+        "Gravity": {"X": 4.371139e-8, "Y": -1.0}, "Wind": {"X": 0.25, "Y": 0.0},
+    }
+    assert physics["Meta"]["TotalOutputCount"] == 3
+    assert physics["Meta"]["VertexCount"] == 1
+    setting = physics["PhysicsSettings"][0]
+    assert [(item["Type"], item["Scale"], item["Reflect"]) for item in setting["Output"]] == [
+        ("X", 3, True), ("Y", 4, True), ("Angle", 2, True),
+    ]
+    assert setting["Vertices"][0]["Position"] == {"X": 1, "Y": 2}
+
+
+def test_streamed_curve_round_trips_to_bezier(tmp_path, monkeypatch):
+    import struct
+    import sys
+    import zlib
+    from types import SimpleNamespace
+
+    from holodori_l2d.rebuild import _motion_json, _streamed_frames
+
+    # v(t) = 2t³ - t² + 3t + 4, for t from 0 to 2.
+    coefficients = (2.0, -1.0, 3.0, 4.0)
+    packed = (struct.pack("<fiiffff", 0, 1, 0, *coefficients)
+              + struct.pack("<fiiffff", 2, 1, 0, 0, 0, 0, 22)
+              + struct.pack("<fi", float("inf"), 0))
+    words = list(struct.unpack(f"<{len(packed) // 4}I", packed))
+    frames = _streamed_frames(words)
+    assert [time for time, _keys in frames] == [0.0, 2.0]
+    assert frames[0][1][0] == (4.0, coefficients)
+
+    parameter = "Parameters/ParamAngleX"
+    clip = {
+        "m_Name": "synthetic", "m_SampleRate": 30,
+        "m_ClipBindingConstant": {"genericBindings": [{"path": zlib.crc32(parameter.encode())}]},
+        "m_MuscleClip": {
+            "m_StartTime": 0, "m_StopTime": 2, "m_LoopTime": 0,
+            "m_Clip": {"data": {
+                "m_StreamedClip": {"data": words, "curveCount": 1},
+                "m_DenseClip": {"m_CurveCount": 0}, "m_ConstantClip": {"data": []},
+            }},
+        },
+    }
+    definition = {"baseAnimation": {"bindings": [{"path": parameter, "name": "ParamAngleX"}]}}
+    objects = [
+        SimpleNamespace(type=SimpleNamespace(name="AnimationClip"), read_typetree=lambda: clip),
+        SimpleNamespace(type=SimpleNamespace(name="MonoBehaviour"), read_typetree=lambda: definition),
+    ]
+    monkeypatch.setitem(sys.modules, "UnityPy", SimpleNamespace(
+        config=SimpleNamespace(FALLBACK_UNITY_VERSION=None), load=lambda _: SimpleNamespace(objects=objects)))
+    monkeypatch.setitem(sys.modules, "holodori_asset_tools", SimpleNamespace(
+        crypto=SimpleNamespace(decrypt=lambda data, name: data)))
+    bundle = tmp_path / "bundle"
+    bundle.write_bytes(b"synthetic")
+    name, motion = _motion_json(bundle)
+    assert name == "synthetic"
+    assert motion["Meta"]["TotalSegmentCount"] == 1
+    assert motion["Meta"]["TotalPointCount"] == 4
+    curve, = motion["Curves"]
+    assert curve["Id"] == "ParamAngleX"
+    t0, v0, kind, t1, v1, t2, v2, t3, v3 = curve["Segments"]
+    assert kind == 1
+
+    def bezier(u, a, b, c, d):
+        return (1 - u)**3 * a + 3 * (1 - u)**2 * u * b + 3 * (1 - u) * u**2 * c + u**3 * d
+
+    for u in (0, 0.25, 0.5, 0.75, 1):
+        t = 2 * u
+        assert bezier(u, t0, t1, t2, t3) == pytest.approx(t, abs=1e-5)
+        assert bezier(u, v0, v1, v2, v3) == pytest.approx(2*t**3 - t**2 + 3*t + 4, abs=1e-5)
