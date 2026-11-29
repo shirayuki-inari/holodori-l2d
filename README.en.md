@@ -117,7 +117,7 @@ output/
 | --- | --- |
 | `--lang chs\|cht` | Search Simplified (default) or Traditional Chinese data |
 | `--character <name or number>` | Filter search results by character |
-| `--refresh` | Update the card catalog (after new cards are released) |
+| `--refresh` | Update the card catalog, or refresh the download index in ID and batch modes |
 | `-o, --output-root <dir>` | Output folder, default `./output` |
 | `--cache-root <dir>` | Download cache, default `./input/.holodori_assets` |
 | `--zip` | Also create a ZIP; several models go into one ZIP (toggle with Z in the list) |
@@ -150,7 +150,7 @@ For experimental motion conversion, pass the original `live2d_mot_*` Unity bundl
 
 ## Data sources and privacy
 
-Searches use the game's official master-data API and asset index directly, with no third-party data mirror; downloading and extraction use [holodori-asset-tools](https://github.com/HolodoriDB/holodori-asset-tools). No game account or login is needed. Search data is cached in `input/.holodori_assets/master/`, so later searches work offline.
+Card search reads master data and the model list from the game's official APIs. Downloads use [holodori-asset-tools](https://github.com/HolodoriDB/holodori-asset-tools) to refresh the asset index and extract assets. Refreshing the download index reads client version and Octo configuration from HolodoriDB's GitHub repository before requesting the index from the official API. No game account or login is needed. Search data is cached in `input/.holodori_assets/master/`, so later searches work offline.
 
 ## Development
 
