@@ -122,6 +122,7 @@ def download_cards(rows: list[dict], index: dict, *, make_zip: bool = False, **o
     """Export each row into its own folder; ``make_zip`` packs all successful ones into one ZIP."""
     from .cli import bundle_exports, prefetch, prepare
 
+    options.setdefault("catalog_revision", index.get("catalog_revision") or 0)
     root = output_dir(options.get("output_root"))
     prefetch([(row["resource_name"], row["card_id"]) for row in rows if downloadable(row)], **options)
     names = export_names(rows, search.browse_rows(index), root)

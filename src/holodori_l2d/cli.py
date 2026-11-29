@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import platform
@@ -10,9 +11,12 @@ import re
 import sys
 import tempfile
 import threading
+import time
 import types
 from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import asdict
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import httpx
 
@@ -25,6 +29,9 @@ from .rebuild import rebuild
 from .util import (cache_dir, display_path, format_size, json_bytes, output_dir, report_item,
                    report_summary, status, summarize, use_utf8_stdio, write_atomic, write_zip)
 from .vtube import ensure_config
+
+if TYPE_CHECKING:
+    from holodori_asset_tools.catalog import Catalog, Entry
 
 
 def _is_id(value: str) -> bool:
@@ -41,48 +48,54 @@ def _batch_entry(card_id: str, folder_name: str) -> None:
     validate_name(folder_name)
 
 
-def _fetch_bundles(catalog: Path, names: list[str], directory: Path, *, workers: int = 8) -> None:
-    """Download and decrypt asset bundles in parallel behind one progress line."""
-    from holodori_asset_tools import catalog as upstream_catalog, crypto
+def _fetch_bundles(jobs: list[tuple[Entry, Path]], *, workers: int = 8) -> None:
+    """Download, validate and decrypt uncached asset bundles in parallel."""
+    from holodori_asset_tools import crypto
 
-    entries = {entry.name: entry for entry in upstream_catalog.Catalog.load(catalog).assetBundles}
-    jobs = [entries[name] for name in names if name in entries]
     if not jobs:
         return
-    total = sum(entry.size for entry in jobs)
+    total = sum(entry.size for entry, _ in jobs)
     received = 0
     lock = threading.Lock()
 
-    def fetch(client: httpx.Client, entry) -> None:
+    def fetch(client: httpx.Client, entry: Entry, destination: Path) -> None:
         nonlocal received
-        error = None
-        for _ in range(3):
-            got = 0
+        for attempt in range(3):
+            data = bytearray()
             try:
-                chunks = []
                 with client.stream("GET", entry.url) as response:
                     response.raise_for_status()
                     for chunk in response.iter_bytes():
-                        chunks.append(chunk)
-                        got += len(chunk)
+                        data.extend(chunk)
                         with lock:
                             received += len(chunk)
-                write_atomic(directory / entry.name, crypto.decrypt(b"".join(chunks), entry.name))
-                return
-            except Exception as failure:
-                error = failure
+                if entry.size > 0 and len(data) != entry.size:
+                    raise ValueError(f"资源大小不符（应为 {entry.size}，实际 {len(data)}）")
+                # The upstream library does not specify whether the catalog hash is
+                # for the downloaded bundle or its decrypted counterpart.
+                matches_raw = entry.md5 and hashlib.md5(data, usedforsecurity=False).hexdigest() == entry.md5.lower()
+                decoded = crypto.decrypt(bytes(data), entry.name)
+                if entry.md5 and not matches_raw:
+                    if hashlib.md5(decoded, usedforsecurity=False).hexdigest() != entry.md5.lower():
+                        raise ValueError("资源 MD5 校验失败")
+            except (httpx.TransportError, httpx.HTTPStatusError, ValueError) as failure:
                 with lock:
-                    received -= got
-        raise RuntimeError(f"{entry.name}：{error}")
+                    received -= len(data)
+                retryable = not isinstance(failure, httpx.HTTPStatusError) or failure.response.status_code >= 500
+                if not retryable or attempt == 2:
+                    raise RuntimeError(f"{entry.name}：{failure}") from failure
+                time.sleep(0.2 * 2**attempt)
+                continue
+            write_atomic(destination, decoded)
+            return
 
     def show(done: int) -> None:
         size = format_size(received) + (f"/{format_size(total)}" if total else "")
         status.update(f"下载资源 {done}/{len(jobs)} · {size}")
 
-    directory.mkdir(parents=True, exist_ok=True)
     with httpx.Client(http2=True, timeout=120, follow_redirects=True) as client:
         pool = ThreadPoolExecutor(max_workers=workers)
-        futures = [pool.submit(fetch, client, entry) for entry in jobs]
+        futures = [pool.submit(fetch, client, entry, path) for entry, path in jobs]
         pending = set(futures)
         try:
             while pending:
@@ -110,23 +123,26 @@ def _extract_bundle(source: Path, destination: Path) -> None:
         raise RuntimeError(f"资源包提取失败：{source.name}：{error}") from error
 
 
-def _catalog_entries(path: Path) -> set[str]:
-    return {entry["name"] for entry in json.loads(path.read_text(encoding="utf-8"))["assetBundles"]}
-
-
-def _load_catalog(catalog: Path, wanted: list[str], *, refreshable: bool) -> set[str]:
-    # The upstream catalog loader fetches only when its cache is absent.
-    # Refresh once if the model or its exact card thumbnail is newer than the cache.
+def _load_catalog(catalog: Path, wanted: list[str], *, refreshable: bool,
+                  min_revision: int = 0, refresh: bool = False) -> Catalog:
     from holodori_asset_tools import catalog as upstream_catalog
 
-    catalog.parent.mkdir(parents=True, exist_ok=True)
-    upstream_catalog.get(catalog)
-    names = _catalog_entries(catalog)
-    if refreshable and not set(wanted) <= names:
-        status.update("更新游戏资源索引……")
-        upstream_catalog.fetch().save(catalog)
-        names = _catalog_entries(catalog)
-    return names
+    cached = upstream_catalog.Catalog.load(catalog) if catalog.exists() or not refreshable else None
+    if not refreshable:
+        return cached
+    if cached is not None and not refresh and cached.revisionId >= min_revision:
+        if set(wanted) <= {entry.name for entry in cached.assetBundles}:
+            return cached
+
+    status.update("更新游戏资源索引……")
+    updated = upstream_catalog.fetch()
+    if cached is not None and updated.revisionId < cached.revisionId:
+        updated = cached
+    if updated.revisionId < min_revision:
+        raise RuntimeError(f"资源索引版本 {updated.revisionId} 低于卡牌目录版本 {min_revision}")
+    if updated is not cached:
+        write_atomic(catalog, json_bytes(asdict(updated)))
+    return updated
 
 
 def _selected_assets(
@@ -174,15 +190,28 @@ def _cache_paths(cache_root: Path | None, catalog_path: Path | None) -> tuple[Pa
     return cache_root, (catalog_path or cache_root / "octo_list.json").resolve()
 
 
-def _download(cache_root: Path, catalog: Path, names: list[str]) -> None:
-    """Fetch the bundles missing from the cache; cached ones need no upstream call."""
-    raw_bundles = cache_root / "raw" / "assetbundles"
-    missing = [name for name in names if not _nonempty(raw_bundles / name)]
-    if missing:
-        _fetch_bundles(catalog, missing, raw_bundles)
-        missing = [name for name in missing if not _nonempty(raw_bundles / name)]
+def _download(cache_root: Path, catalog: Catalog, names: list[str]) -> dict[str, Path]:
+    """Locate or fetch bundles by catalog identity and return the paths for this revision."""
+    entries = {entry.name: entry for entry in catalog.assetBundles}
+    paths = {}
+    jobs = []
+    for name in dict.fromkeys(names):
+        validate_name(name)
+        entry = entries[name]
+        # Isolate revisions so a concurrent download cannot replace the file we are using.
+        # When no content hash is available, the catalog revision also identifies the file.
+        identity = (entry.objectName, entry.size, entry.md5.lower() or catalog.revisionId)
+        version = hashlib.sha256(json_bytes(identity)).hexdigest()
+        path = cache_root / "raw" / "assetbundles" / version / name
+        paths[name] = path
+        if not _nonempty(path):
+            jobs.append((entry, path))
+    if jobs:
+        _fetch_bundles(jobs)
+    missing = [name for name, path in paths.items() if not _nonempty(path)]
     if missing:
         raise RuntimeError("下载后仍缺少资源：" + ", ".join(missing))
+    return paths
 
 
 def _remove_stale(folder: Path, files: list[str]) -> list[str]:
@@ -202,7 +231,8 @@ def _remove_stale(folder: Path, files: list[str]) -> list[str]:
 
 
 def prefetch(models: list[tuple[str, str | None]], *, cache_root: Path | None = None,
-             catalog_path: Path | None = None, motion_level: str | None = None, **_: object) -> None:
+             catalog_path: Path | None = None, motion_level: str | None = None,
+             catalog_revision: int = 0, **_: object) -> None:
     """Download several models' assets in one upstream call.
 
     ``models`` holds (asset ID, card ID) pairs. Failures are only reported here:
@@ -211,10 +241,12 @@ def prefetch(models: list[tuple[str, str | None]], *, cache_root: Path | None = 
     if len(models) < 2 or importlib.util.find_spec("holodori_asset_tools") is None:
         return
     try:
-        cache_root, catalog = _cache_paths(cache_root, catalog_path)
+        cache_root, catalog_file = _cache_paths(cache_root, catalog_path)
         parsed = [(*model_id_from_input(asset_id), card_id) for asset_id, card_id in models]
         wanted = [f"live2d_mdl_{model_id}" for model_id, _, _ in parsed]
-        names = _load_catalog(catalog, wanted, refreshable=catalog_path is None)
+        catalog = _load_catalog(catalog_file, wanted, refreshable=catalog_path is None,
+                                min_revision=catalog_revision)
+        names = {entry.name for entry in catalog.assetBundles}
         selected = []
         for model_id, character, card_id in parsed:
             try:
@@ -238,6 +270,7 @@ def prepare(
     output_root: Path | None = None,
     cache_root: Path | None = None,
     catalog_path: Path | None = None,
+    catalog_revision: int = 0,
     motion_level: str | None = None,
     force: bool = False,
     make_zip: bool = False,
@@ -265,26 +298,27 @@ def prepare(
     same_owner = same_export_owner(previous_owner, owner)
     if previous_owner is not None and not same_owner and not force:
         raise ValueError(f"输出目录属于其他导出（{previous_owner}），请换一个目录或使用 --force：{destination}")
-    cache_root, catalog = _cache_paths(cache_root, catalog_path)
-    raw_bundles = cache_root / "raw" / "assetbundles"
+    cache_root, catalog_file = _cache_paths(cache_root, catalog_path)
     notes = []
 
     status.update("读取资源索引……")
-    names = _load_catalog(catalog, [bundle, *filter(None, [card_thumbnail_name(card_id)])],
-                          refreshable=catalog_path is None)
+    wanted = [bundle, *filter(None, [card_thumbnail_name(card_id)])]
+    catalog = _load_catalog(catalog_file, wanted, refreshable=catalog_path is None,
+                            min_revision=catalog_revision)
+    names = {entry.name for entry in catalog.assetBundles}
     expressions, motions = _selected_assets(names, model_id, character, motion_level)
     thumbnail = select_thumbnail(names, card_id)
     if thumbnail is None and card_thumbnail_name(card_id) is not None:
         notes.append("未找到卡牌缩略图，未生成 icon.jpg")  # Outfit-only models never have one.
     thumbnails = [thumbnail] if thumbnail else []
-    _download(cache_root, catalog, [bundle, *expressions, *motions, *thumbnails])
+    bundles = _download(cache_root, catalog, [bundle, *expressions, *motions, *thumbnails])
 
     with tempfile.TemporaryDirectory(prefix="live2d-extract-", dir=cache_root) as temp:
         extracted = Path(temp)
         to_extract = [bundle, *expressions, *thumbnails]
         for number, name in enumerate(to_extract, 1):
             status.update(f"提取资源 {number}/{len(to_extract)}")
-            _extract_bundle(raw_bundles / name, extracted)
+            _extract_bundle(bundles[name], extracted)
         model_dir = extracted / bundle
         if not model_dir.is_dir() or not any(model_dir.glob("*.png")):
             raise RuntimeError(f"模型包提取失败：{bundle}")
@@ -292,7 +326,7 @@ def prepare(
         if missing:
             raise RuntimeError("表情包提取失败：" + ", ".join(missing))
         status.update("生成模型文件……" if not motions else f"生成模型文件并转换 {len(motions)} 个动作……")
-        summary = rebuild(model_dir, destination, motion_bundles=[raw_bundles / name for name in motions],
+        summary = rebuild(model_dir, destination, motion_bundles=[bundles[name] for name in motions],
                           force=force, model_name=model_name)
         if thumbnail:
             icon = save_icon(extracted / thumbnail, destination, force=force)
@@ -370,7 +404,7 @@ def _parser() -> argparse.ArgumentParser:
     add("--lang", choices=("chs", "cht"), default="chs", help="搜索语言：简中/繁中")
     add("--character", help="按角色名或编号筛选搜索结果")
     add("--pack-character", metavar="角色名或编号", help="下载角色全部模型，生成角色名.zip")
-    add("--refresh", action="store_true", help="刷新官方卡牌目录")
+    add("--refresh", action="store_true", help="刷新卡牌目录，或在 ID / 批量模式下刷新资源索引")
     add("--app-version", default=APP_VERSION, help="游戏客户端版本（默认 auto，过期时自动查询官方商店）")
     add("--batch", type=Path, help="批量清单：每行一个卡牌/模型 ID 和自定义保存文件夹名（允许空格）")
     add("-o", "--output-root", type=Path, help="输出根目录（默认当前目录/output）")
@@ -415,6 +449,10 @@ def main() -> None:
         make_zip=args.zip,
     )
     try:
+        direct_id = args.asset_id is not None and _is_id(args.asset_id)
+        if args.refresh and args.catalog is None and (direct_id or args.batch is not None):
+            _, catalog_file = _cache_paths(args.cache_root, None)
+            _load_catalog(catalog_file, [], refreshable=True, refresh=True)
         if args.pack_character is not None:
             from . import search
             from .character_pack import download_character, resolve_character
@@ -424,7 +462,7 @@ def main() -> None:
             result = download_character(resolve_character(index, args.pack_character), index, **options)
         elif args.batch is not None:
             result = prepare_batch(args.batch, **options)
-        elif args.asset_id is not None and _is_id(args.asset_id):
+        elif direct_id:
             with status.scope(args.asset_id):
                 result = prepare(args.asset_id, **options)
             if not args.json:
