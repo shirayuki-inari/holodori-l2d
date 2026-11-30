@@ -29,3 +29,34 @@ jobs:
         run: python -m pytest -q
       - name: Check CLI entry point
         run: python -m holodori_l2d --help
+  assets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build and install the wheel with real asset dependencies
+        run: |
+          python -m pip install build
+          python -m build --wheel
+          wheels=(dist/*.whl)
+          python -m pip install "${wheels[0]}[assets]"
+      - name: Check native asset imports and CLI
+        run: |
+          python -m holodori_l2d --version
+          python - <<'PY'
+          import sys
+
+          from holodori_l2d.assets import unity_loading
+
+          assert "cricodecs" not in sys.modules
+          with unity_loading() as unity:
+              assert "cricodecs" not in sys.modules
+              from holodori_asset_tools.entrypoint.extract import AssetBundle
+              assert callable(AssetBundle.load)
+              assert "cricodecs" in sys.modules
+              assert callable(unity.load)
+          PY
