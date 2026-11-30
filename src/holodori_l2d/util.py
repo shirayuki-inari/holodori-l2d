@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -92,6 +93,33 @@ def output_dir(root: Path | None = None) -> Path:
     return root or Path.cwd() / "output"
 
 
+def _extended_windows_path(path: str) -> str:
+    if path.startswith(("\\\\?\\", "\\\\.\\")):
+        return path
+    if path.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + path[2:]
+    return "\\\\?\\" + path
+
+
+def filesystem_path(path: Path) -> Path:
+    """Use the Windows extended-length namespace for filesystem operations."""
+    if os.name == "nt":
+        # The namespace requires absolute paths and does not interpret "." or "..".
+        return Path(_extended_windows_path(os.path.abspath(path)))
+    return path
+
+
+def without_windows_prefix(path: Path) -> Path:
+    """Use the familiar drive or share name in reports."""
+    if os.name == "nt":
+        value = str(path)
+        if value[:8].upper() == "\\\\?\\UNC\\":
+            return Path("\\\\" + value[8:])
+        if value.startswith("\\\\?\\") and value[5:7] == ":\\":
+            return Path(value[4:])
+    return path
+
+
 def use_utf8_stdio() -> None:
     # PowerShell pipes expect UTF-8 even when Python inherited a legacy code page.
     for stream in (sys.stdout, sys.stderr):
@@ -131,16 +159,17 @@ def write_checked(path: Path, data: bytes, *, force: bool) -> Path:
 
 def write_zip(destination: Path, folders: Iterable[Path], extra: dict[str, bytes] | None = None) -> Path:
     """Atomically archive each folder under its own name, plus extra root files."""
-    temporary = _temporary(destination.parent, ".zip")
+    target = filesystem_path(destination)
+    temporary = _temporary(target.parent, ".zip")
     try:
         with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as archive:
             for name, data in (extra or {}).items():
                 archive.writestr(name, data)
-            for folder in folders:
+            for folder in map(filesystem_path, folders):
                 for path in sorted(folder.rglob("*")):
                     if path.is_file():
                         archive.write(path, f"{folder.name}/{path.relative_to(folder).as_posix()}")
-        temporary.replace(destination)
+        temporary.replace(target)
     finally:
         temporary.unlink(missing_ok=True)
     return destination
@@ -153,7 +182,7 @@ def summarize(results: list[dict]) -> dict:
 
 def display_path(path: str | Path) -> str:
     """Show paths under the working directory relative to it, others in full."""
-    path = Path(path)
+    path = without_windows_prefix(Path(path))
     try:
         return str(path.relative_to(Path.cwd()))
     except ValueError:

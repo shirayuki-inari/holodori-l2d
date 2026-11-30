@@ -26,8 +26,9 @@ from .icon import card_thumbnail_name, save_icon, select_thumbnail
 from .master import APP_VERSION
 from .naming import card_model_id, model_id_from_input, validate_name
 from .rebuild import rebuild
-from .util import (cache_dir, display_path, format_size, json_bytes, output_dir, report_item,
-                   report_summary, status, summarize, use_utf8_stdio, write_atomic, write_zip)
+from .util import (cache_dir, display_path, filesystem_path, format_size, json_bytes, output_dir,
+                   report_item, report_summary, status, summarize, use_utf8_stdio, without_windows_prefix,
+                   write_atomic, write_zip)
 
 if TYPE_CHECKING:
     from holodori_asset_tools.catalog import Catalog, Entry
@@ -179,7 +180,7 @@ def _nonempty(path: Path) -> bool:
 
 def zip_exports(folders: list[Path], destination: Path, *, force: bool) -> tuple[Path, bool]:
     """Archive exported folders into one ZIP; return it and whether it was written."""
-    if destination.exists() and not force:
+    if filesystem_path(destination).exists() and not force:
         return destination, False
     status.update("打包 ZIP……")
     return write_zip(destination, folders), True
@@ -199,9 +200,9 @@ def bundle_exports(results: list[dict], root: Path, name: str, *, force: bool) -
 
 
 def _cache_paths(cache_root: Path | None, catalog_path: Path | None) -> tuple[Path, Path]:
-    cache_root = cache_dir(cache_root).resolve()
+    cache_root = filesystem_path(cache_dir(cache_root)).resolve()
     cache_root.mkdir(parents=True, exist_ok=True)
-    return cache_root, (catalog_path or cache_root / "octo_list.json").resolve()
+    return cache_root, filesystem_path(catalog_path or cache_root / "octo_list.json").resolve()
 
 
 def _download(cache_root: Path, catalog: Catalog, names: list[str]) -> dict[str, Path]:
@@ -291,7 +292,7 @@ def prepare(
     model_id, character = model_id_from_input(asset_id)
     bundle = f"live2d_mdl_{model_id}"
     card_id = card_info.get("card_id") if card_info is not None else asset_id
-    destination = output_dir(output_root).resolve() / (output_name or f"live2d_{model_id}")
+    destination = filesystem_path(output_dir(output_root)).resolve() / (output_name or f"live2d_{model_id}")
     owner = ((card_info or {}).get("export_id") or (card_info or {}).get("card_id")
              or (asset_id if card_model_id(asset_id) is not None else bundle))
     check_destination(destination, owner, force=force)
@@ -336,25 +337,25 @@ def prepare(
         if thumbnail:
             icon = save_icon(extracted / thumbnail, staged)
             generated.append(icon.name)
-            summary["icon"] = str(destination / icon.name)
+            summary["icon"] = str(without_windows_prefix(destination / icon.name))
             summary["icon_asset"] = thumbnail
 
         model = Path(summary["model"])
         config, removed = publish_export(staged, destination, generated, model, {
             **(card_info or {}), "asset_id": model_id, "export_id": owner, "files": files,
         }, force=force)
-        summary["model"] = str(destination / model.name)
-        summary["vtube"] = str(config)
+        summary["model"] = str(without_windows_prefix(destination / model.name))
+        summary["vtube"] = str(without_windows_prefix(config))
     if removed:
         summary["removed"] = removed
     summary["asset_id"] = model_id
     if output_name is not None:
         summary.update(card_id=card_id, output_name=output_name)
-    summary["output_dir"] = str(destination)
+    summary["output_dir"] = str(without_windows_prefix(destination))
     if make_zip:
         archive, written = zip_exports([destination], destination.with_name(destination.name + ".zip"),
                                        force=force)
-        summary["zip"] = str(archive)
+        summary["zip"] = str(without_windows_prefix(archive))
         if not written:
             notes.append("压缩包已存在，未覆盖（需要更新时加 --force）")
     if notes:
@@ -367,6 +368,7 @@ def prepare_batch(batch_file: Path, *, make_zip: bool = False, **options: object
 
     With ``make_zip`` all successful folders go into one ZIP named after the batch file.
     """
+    batch_file = filesystem_path(batch_file)
     entries = [(number, line.strip())
                for number, line in enumerate(batch_file.read_text(encoding="utf-8-sig").splitlines(), 1)
                if line.strip() and not line.strip().startswith("#")]

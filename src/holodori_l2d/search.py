@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import master
 from .naming import card_model_id
-from .util import cache_dir, json_bytes, status, use_utf8_stdio, write_atomic
+from .util import cache_dir, filesystem_path, json_bytes, status, use_utf8_stdio, write_atomic
 
 
 SCHEMAS = {
@@ -106,6 +106,7 @@ def load_index(cache_root: Path, *, language: str = "chs", refresh: bool = False
                app_version: str = master.APP_VERSION) -> dict:
     if language not in LANGUAGES:
         raise ValueError("语言应为 chs 或 cht")
+    cache_root = filesystem_path(cache_root)
     path = cache_root / f"cards-{language}.json"
     cached = {}
     if path.exists() and not refresh:

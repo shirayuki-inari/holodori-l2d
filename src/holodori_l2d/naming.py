@@ -10,6 +10,8 @@ from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 
+from .util import filesystem_path
+
 
 CARD_ID = re.compile(r"(\d{5})-\d+-([a-z0-9]+-\d{4}-\d{2})")
 MODEL_ID = re.compile(r"(\d{5})-([a-z0-9]+-\d{4}-\d{2})")
@@ -72,13 +74,14 @@ def candidates(base: str, identifier: str) -> Iterator[str]:
 
 
 def list_names(root: Path) -> dict[str, Path]:
+    root = filesystem_path(root)
     return {p.name.casefold(): p for p in root.iterdir()} if root.is_dir() else {}
 
 
 def read_export_info(folder: Path) -> dict:
     """Read an export's ownership and generated-file record; {} when absent or invalid."""
     try:
-        data = json.loads((folder / EXPORT_INFO).read_text(encoding="utf-8"))
+        data = json.loads((filesystem_path(folder) / EXPORT_INFO).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}

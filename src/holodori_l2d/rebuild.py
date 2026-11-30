@@ -19,7 +19,7 @@ from itertools import pairwise
 from pathlib import Path
 
 from .naming import validate_name
-from .util import use_utf8_stdio, write_checked
+from .util import filesystem_path, use_utf8_stdio, write_checked
 
 
 BLENDS = {0: "Overwrite", 1: "Add", 2: "Multiply"}
@@ -329,6 +329,9 @@ def rebuild(
     force: bool = False,
     model_name: str | None = None,
 ) -> dict:
+    model_dir = filesystem_path(model_dir)
+    result_dir = output_dir
+    output_dir = filesystem_path(output_dir)
     if not model_dir.is_dir():
         raise ValueError(f"找不到已提取的模型目录：{model_dir}")
     match = re.fullmatch(r"live2d_mdl_(\d{5})-.+", model_dir.name)
@@ -389,9 +392,9 @@ def rebuild(
     expressions, expression_ids = _write_expressions(model_dir, char_id, write_json)
     if expressions:
         references["Expressions"] = expressions
-    sources = list(motion_bundles or [])
+    sources = list(map(filesystem_path, motion_bundles or []))
     if motion_directory is not None:
-        sources.extend(sorted(motion_directory.glob(motion_pattern)))
+        sources.extend(sorted(filesystem_path(motion_directory).glob(motion_pattern)))
     motions = _write_motions(dict.fromkeys(sources), write_json)
     if motions:
         references["Motions"] = motions
@@ -404,7 +407,7 @@ def rebuild(
     model_json = {"Version": 3, "FileReferences": references, "Groups": groups, "HitAreas": []}
     write_json(model_name + ".model3.json", model_json)
     return {
-        "model": str(output_dir / (model_name + ".model3.json")),
+        "model": str(result_dir / (model_name + ".model3.json")),
         "textures": len(textures),
         "physics_groups": len(rig["SubRigs"]) if rig is not None else 0,
         "expressions": len(expressions),

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .naming import candidates, card_filename, list_names
 from .search import character_label, normalize
-from .util import display_path, json_bytes, output_dir, status, write_zip
+from .util import display_path, filesystem_path, json_bytes, output_dir, status, without_windows_prefix, write_zip
 
 
 MANIFEST = "holodori-character.json"
@@ -58,11 +58,12 @@ def _archive_path(root: Path, character_id: str, name: str) -> Path:
 
 def make_character_zip(root: Path, character_id: str, name: str,
                        results: list[dict], index: dict, *, force: bool = False) -> Path:
+    root = filesystem_path(root)
     root.mkdir(parents=True, exist_ok=True)
     destination = _archive_path(root, character_id, name)
     if destination.exists() and not force:
         return destination
-    folders = [Path(item["result"]["output_dir"]) for item in results]
+    folders = [filesystem_path(Path(item["result"]["output_dir"])) for item in results]
     if len({p.name.casefold() for p in folders}) != len(folders):
         raise ValueError("角色整包内的模型目录名重复")
     for folder in folders:
@@ -99,6 +100,6 @@ def download_character(character_id: str, index: dict, **options) -> dict:
     status.update("打包角色 ZIP……")
     archive = make_character_zip(output_dir(options.get("output_root")), character_id, name,
                                  result["results"], index, force=bool(options.get("force")))
-    result["zip"] = str(archive)
+    result["zip"] = str(without_windows_prefix(archive))
     status.print(f"角色整包：{display_path(archive)}")
     return result

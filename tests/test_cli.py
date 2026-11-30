@@ -10,6 +10,7 @@ import pytest
 
 from holodori_l2d import cli, export
 from holodori_l2d.naming import export_owner
+from holodori_l2d.util import filesystem_path
 
 
 @dataclass
@@ -42,15 +43,22 @@ def asset_tools(monkeypatch):
     return package
 
 
-def test_prepare_offline_with_synthetic_assets(tmp_path, monkeypatch, asset_tools):
+@pytest.mark.parametrize("long_paths", [False, True], ids=["regular-paths", "long-paths"])
+def test_prepare_offline_with_synthetic_assets(tmp_path, monkeypatch, asset_tools, long_paths):
     card_id, folder_name, title = "04016-5-uniq-0079-00", "中文卡牌♡（角色）", "中文卡牌♡"
     model_name = "live2d_mdl_04016-uniq-0079-00"
     expression_name = "live2d_exp_smile-01_04016_000"
     thumbnail_name = "img_card_live_thumb_04016-5-uniq-0079-00"
     selected = [model_name, expression_name, thumbnail_name]
     cache = tmp_path / "cache"
-    cache.mkdir()
-    (cache / "octo_list.json").write_text(
+    output = tmp_path / "output"
+    if long_paths:
+        folder_name, title = "f" * 120, "m" * 120
+        cache = cache / ("a" * 120) / ("b" * 120)
+        output = output / ("r" * 110) / ("s" * 40)
+    native_cache = filesystem_path(cache)
+    native_cache.mkdir(parents=True)
+    (native_cache / "octo_list.json").write_text(
         json.dumps({"assetBundles": [{"name": name} for name in selected]}), encoding="utf-8")
 
     def fake_fetch(jobs):
@@ -77,8 +85,7 @@ def test_prepare_offline_with_synthetic_assets(tmp_path, monkeypatch, asset_tool
 
     monkeypatch.setattr(cli, "_fetch_bundles", fake_fetch)
     monkeypatch.setattr(cli, "_extract_bundle", fake_extract)
-    options = dict(output_name=folder_name, model_name=title,
-                   output_root=tmp_path / "output", cache_root=cache)
+    options = dict(output_name=folder_name, model_name=title, output_root=output, cache_root=cache)
 
     def fail_icon(*args, **kwargs):
         raise OSError("cannot convert icon")
@@ -87,28 +94,33 @@ def test_prepare_offline_with_synthetic_assets(tmp_path, monkeypatch, asset_tool
         patch.setattr(cli, "save_icon", fail_icon)
         with pytest.raises(OSError, match="cannot convert icon"):
             cli.prepare(card_id, **options)
-        assert not list(options["output_root"].iterdir())
+        assert not list(filesystem_path(output).iterdir())
 
     result = cli.prepare(card_id, **options, make_zip=True)
-    out = Path(result["output_dir"])
+    if long_paths:
+        assert len(result["model"]) > 260
+        assert len(result["zip"]) > 260
+        assert not result["model"].startswith("\\\\?\\")
+    out = filesystem_path(Path(result["output_dir"]))
     assert out.name == folder_name
-    model = json.loads(Path(result["model"]).read_text(encoding="utf-8"))
+    model = json.loads(filesystem_path(Path(result["model"])).read_text(encoding="utf-8"))
     assert model["FileReferences"]["Textures"] == [f"{title}.4096/texture.png"]
     assert (out / f"{title}.4096/texture.png").read_bytes() == b"synthetic PNG bytes"
     assert (out / model["FileReferences"]["Moc"]).read_bytes() == b"MOC3synthetic"
     assert result["expressions"] == 1 and result["motions"] == 0
     assert export_owner(out) == card_id
-    vtube = json.loads(Path(result["vtube"]).read_text(encoding="utf-8"))
+    customized = filesystem_path(Path(result["vtube"]))
+    vtube = json.loads(customized.read_text(encoding="utf-8"))
     assert vtube["FileReferences"]["Icon"] == "icon.jpg" and (out / "icon.jpg").is_file()
     info = json.loads((out / ".holodori-model.json").read_text(encoding="utf-8"))
     assert info["asset_id"] == "04016-uniq-0079-00"
     assert info["export_id"] == card_id
     assert f"{title}.model3.json" in info["files"]
     assert f"{title}.vtube.json" not in info["files"]  # User settings are never cleaned up.
-    with zipfile.ZipFile(result["zip"]) as archive:
+    with zipfile.ZipFile(filesystem_path(Path(result["zip"]))) as archive:
         assert f"{folder_name}/{title}.model3.json" in archive.namelist()
+        assert archive.read(f"{folder_name}/{title}.4096/texture.png") == b"synthetic PNG bytes"
 
-    customized = Path(result["vtube"])
     customized.write_text("custom settings", encoding="utf-8")
     before = {path: path.read_bytes() for path in out.rglob("*") if path.is_file()}
     with monkeypatch.context() as patch:
