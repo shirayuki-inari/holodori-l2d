@@ -2,22 +2,20 @@
 
 from __future__ import annotations
 
-import filecmp
-import hashlib
 import importlib.util
 import re
-import shutil
 import tempfile
 from datetime import datetime
 from pathlib import Path
 
 from . import assets, catalog, search
 from .icon import card_thumbnail_name, save_icon, select_thumbnail
-from .naming import (EXPORT_INFO, card_model_id, export_key, export_names, export_owner, model_id_from_input,
+from .naming import (EXPORT_INFO, card_model_id, export_key, export_names, model_id_from_input, owner_from_info,
                      read_export_info, same_export_owner, validate_name)
-from .rebuild import rebuild
+from .publication import check_output_folder, publish_files
+from .rebuild import build_model
 from .search import character_label, downloadable
-from .util import (display_path, filesystem_path, json_bytes, output_dir, report_item, report_summary,
+from .util import (display_path, filesystem_path, json_bytes, output_dir, path_lock, report_item, report_summary,
                    status, summarize, without_windows_prefix, write_atomic, write_zip)
 from .vtube import ensure_config
 
@@ -25,15 +23,25 @@ from .vtube import ensure_config
 MOTION_LEVEL = re.compile(r"lv[0-9]{2}")
 
 
-def check_destination(destination: Path, owner: str, *, force: bool) -> bool:
-    if destination.resolve() != destination or (destination.exists() and not destination.is_dir()):
-        raise ValueError(f"输出路径不是普通目录：{destination}")
-    previous_owner = export_owner(destination)
+def check_destination(destination: Path, owner: str, *, force: bool,
+                      asset_id: str | None = None) -> dict | None:
+    check_output_folder(destination)
+    previous = read_export_info(destination)
+    previous_owner = owner_from_info(previous)
     if same_export_owner(previous_owner, owner):
-        return True
+        return previous
+    if asset_id is not None and previous_owner is not None:
+        model_owner = f"live2d_mdl_{asset_id}"
+        previous_asset = previous.get("asset_id")
+        if previous_asset is None:
+            resource = previous.get("resource_name")
+            previous_asset = (resource.removeprefix("live2d_mdl_") if isinstance(resource, str)
+                              else card_model_id(previous_owner))
+        if model_owner in (owner, previous_owner) and previous_asset == asset_id:
+            return previous
     if previous_owner is not None and not force:
         raise ValueError(f"输出目录属于其他导出（{previous_owner}），请换一个目录或使用 --force：{destination}")
-    return False
+    return None
 
 
 def _stale_files(folder: Path, files: list[str]) -> list[str]:
@@ -59,94 +67,29 @@ def _stale_files(folder: Path, files: list[str]) -> list[str]:
     return stale
 
 
-def _prune(path: Path, root: Path) -> None:
-    for parent in path.parents:
-        if parent == root or not parent.is_dir() or any(parent.iterdir()):
-            break
-        parent.rmdir()
-
-
-def _install(staged: Path, destination: Path, changed: list[str], stale: list[str]) -> None:
-    """Replace generated files, keeping backups until the new record is in place."""
-    backups = staged.parent / "previous"
-    applied: list[tuple[Path, Path | None]] = []
-    new_parents = []
-    changes = [(name, staged / name) for name in changed]
-    changes.extend((name, None) for name in stale)
-    changes.append((EXPORT_INFO, staged / EXPORT_INFO))
-    try:
-        for name, source in changes:
-            target = destination / name
-            backup = None
-            if target.exists():
-                backup = backups / name
-                backup.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(target, backup)
-            if source is None:
-                target.unlink()
-            else:
-                if not target.parent.exists():
-                    new_parents.append(target)
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                source.replace(target)
-            applied.append((target, backup))
-    except BaseException:
-        for target, backup in reversed(applied):
-            if backup is None:
-                target.unlink(missing_ok=True)
-            else:
-                backup.replace(target)
-        for path in reversed(new_parents):
-            _prune(path, destination)
-        raise
-    for name in stale:
-        _prune(destination / name, destination)
-
-
 def publish_export(staged: Path, destination: Path, files: list[str], model: Path,
                    info: dict, *, force: bool) -> tuple[Path, list[str]]:
     """Publish a complete export after checking ownership and every output path."""
-    lock_id = hashlib.sha256(destination.name.casefold().encode("utf-8")).hexdigest()
-    lock = destination.parent / f".holodori-export-{lock_id}.lock"
-    try:
-        lock.mkdir()
-    except FileExistsError as error:
-        raise ValueError(f"另一次导出正在使用目录，请稍后重试：{destination}") from error
-    try:
-        same_owner = check_destination(destination, info["export_id"], force=force)
+    with path_lock(destination, timeout=0):
+        asset_id = info.get("asset_id")
+        previous = check_destination(destination, info["export_id"], force=force, asset_id=asset_id)
+        stale = _stale_files(destination, files) if previous is not None else []
+        if previous is not None and info["export_id"] == f"live2d_mdl_{asset_id}":
+            # A model-only retry must retain any specific ownership already recorded.
+            info = {**previous, **info, "export_id": owner_from_info(previous)}
         config = destination / (model.name.removesuffix(".model3.json") + ".vtube.json")
         if config.exists():
             if not config.is_file():
                 raise ValueError(f"VTube Studio 配置路径不是文件：{config}")
         elif not config.is_symlink():
-            ensure_config(model, existing_icon=(destination / "icon.jpg").is_file())
+            ensure_config(model, existing_icon="icon.jpg" not in stale and (destination / "icon.jpg").is_file())
             files = [*files, config.name]
         else:
             raise ValueError(f"VTube Studio 配置路径不是文件：{config}")
 
         write_atomic(staged / EXPORT_INFO, json_bytes(info))
-        if not destination.exists():
-            staged.rename(destination)
-            return config, []
-
-        changed = []
-        for name in [*files, EXPORT_INFO]:
-            target = destination / name
-            if target.resolve() != target or (target.exists() and not target.is_file()):
-                raise ValueError(f"输出路径不是普通文件：{target}")
-            if name == EXPORT_INFO:
-                continue
-            if target.is_file():
-                if filecmp.cmp(staged / name, target, shallow=False):
-                    continue
-                if not force:
-                    raise ValueError(f"输出文件已存在且内容不同（可使用 --force）：{target}")
-            changed.append(name)
-        stale = _stale_files(destination, files) if same_owner else []
-        _install(staged, destination, changed, stale)
+        publish_files(staged, destination, files, force=force, stale=stale, record=EXPORT_INFO)
         return config, stale
-    finally:
-        lock.rmdir()
 
 
 def _selected_assets(
@@ -165,18 +108,17 @@ def _selected_assets(
 
 def zip_exports(folders: list[Path], destination: Path, *, force: bool) -> tuple[Path, bool]:
     """Archive exported folders into one ZIP; return it and whether it was written."""
-    if filesystem_path(destination).exists() and not force:
-        return destination, False
     status.update("打包 ZIP……")
-    return write_zip(destination, folders), True
+    return destination, write_zip(destination, folders, force=force)
 
 
-def bundle_exports(results: list[dict], root: Path, name: str, *, force: bool) -> Path | None:
+def bundle_exports(results: list[dict], root: Path, name: str, *, force: bool,
+                   single_folder_name: bool = True) -> Path | None:
     """Pack all successful exports together: one model as <folder>.zip, several as <name>.zip."""
     folders = [Path(item["result"]["output_dir"]) for item in results if item["status"] == "ok"]
     if not folders:
         return None
-    destination = (folders[0].with_name(folders[0].name + ".zip") if len(folders) == 1
+    destination = (folders[0].with_name(folders[0].name + ".zip") if single_folder_name and len(folders) == 1
                    else root / f"{name}.zip")
     archive, written = zip_exports(folders, destination, force=force)
     status.print(f"压缩包：{display_path(archive)}" if written
@@ -225,6 +167,7 @@ def prepare(
     card_info: dict | None = None,
     output_root: Path | None = None,
     cache_root: Path | None = None,
+    language: str = "chs",
     catalog_path: Path | None = None,
     catalog_revision: int = 0,
     motion_level: str | None = None,
@@ -245,18 +188,24 @@ def prepare(
         validate_name(model_name)
 
     model_id, character = model_id_from_input(asset_id)
+    cache_root, catalog_file = catalog.cache_paths(cache_root, catalog_path)
+    if card_info is None and card_model_id(asset_id) is not None:
+        known = search.cached_card(cache_root / "master", asset_id, language,
+                                   catalog_file if catalog_path is not None else None)
+        if known is not None:
+            if not known["resource_name"]:
+                raise ValueError(f"卡牌目录中没有此卡牌的模型：{asset_id}")
+            model_id, character = model_id_from_input(known["resource_name"])
     bundle = f"live2d_mdl_{model_id}"
     card_id = card_info.get("card_id") if card_info is not None else asset_id
     destination = filesystem_path(output_dir(output_root)).resolve() / (output_name or f"live2d_{model_id}")
     owner = ((card_info or {}).get("export_id") or (card_info or {}).get("card_id")
              or (asset_id if card_model_id(asset_id) is not None else bundle))
-    check_destination(destination, owner, force=force)
-    cache_root, catalog_file = catalog.cache_paths(cache_root, catalog_path)
+    check_destination(destination, owner, force=force, asset_id=model_id)
     notes = []
 
     status.update("读取资源索引……")
-    wanted = [bundle, *filter(None, [card_thumbnail_name(card_id)])]
-    snapshot = catalog.load_catalog(catalog_file, wanted, refreshable=catalog_path is None,
+    snapshot = catalog.load_catalog(catalog_file, [bundle], refreshable=catalog_path is None,
                                     min_revision=catalog_revision)
     names = snapshot.names
     expressions, motions = _selected_assets(names, model_id, character, motion_level)
@@ -283,20 +232,19 @@ def prepare(
             raise RuntimeError("表情包提取失败：" + ", ".join(missing))
         status.update("生成模型文件……" if not motions else f"生成模型文件并转换 {len(motions)} 个动作……")
         try:
-            summary = rebuild(model_dir, staged, motion_bundles=[bundles[name] for name in motions],
-                              model_name=model_name)
+            summary = build_model(model_dir, staged, motion_bundles=[bundles[name] for name in motions],
+                                  model_name=model_name)
         except (KeyError, TypeError, OverflowError) as error:
             raise ValueError(f"模型资源格式无效：{bundle}（{error}）") from error
         files = summary.pop("files")
-        generated = files.copy()
         if thumbnail:
             icon = save_icon(extracted / thumbnail, staged)
-            generated.append(icon.name)
+            files.append(icon.name)
             summary["icon"] = str(without_windows_prefix(destination / icon.name))
             summary["icon_asset"] = thumbnail
 
         model = Path(summary["model"])
-        config, removed = publish_export(staged, destination, generated, model, {
+        config, removed = publish_export(staged, destination, files, model, {
             **(card_info or {}), "asset_id": model_id, "export_id": owner, "files": files,
         }, force=force)
         summary["model"] = str(without_windows_prefix(destination / model.name))

@@ -304,27 +304,31 @@ def decrypt_pack(data: bytes, key_hex: str) -> bytes:
 
 
 def read_table(client, pack: dict, schema: dict[int, str], cache_root: Path) -> list[dict]:
-    identity = hashlib.sha256((pack["type"] + ":" + pack["file_name"]).encode()).hexdigest()
-    path = cache_root / "packs" / (identity + ".pack")
-    data = path.read_bytes() if path.exists() else b""
-    plain = None
-    if len(data) == pack["file_size"]:
-        try:
-            plain = decrypt_pack(data, pack["crypto_key"])
-        except ValueError:
-            pass  # Re-fetch a corrupt cached pack; validate before replacing it.
-    if plain is None:
-        response = client.get(pack["download_url"])
-        response.raise_for_status()
-        data = response.content
-        if len(data) != pack["file_size"]:
-            raise ValueError(f"主数据包下载长度不符：{pack['type']}")
-        plain = decrypt_pack(data, pack["crypto_key"])
-    if not path.exists() or path.read_bytes() != data:
-        write_atomic(path, data)
     table = "Lang" if pack["type"].startswith("Lang") else pack["type"]
     if table not in {"Lang", "Card", "Character", "Costume"}:
         raise ValueError(f"不支持的主数据表：{table}")
+    identity = hashlib.sha256((pack["type"] + ":" + pack["file_name"]).encode()).hexdigest()
+    path = cache_root / "packs" / (identity + ".pack")
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        data = b""
+    if len(data) == pack["file_size"]:
+        try:
+            return _read_rows(decrypt_pack(data, pack["crypto_key"]), table, schema)
+        except ValueError:
+            pass  # Re-fetch a corrupt cached pack; validate before replacing it.
+    response = client.get(pack["download_url"])
+    response.raise_for_status()
+    data = response.content
+    if len(data) != pack["file_size"]:
+        raise ValueError(f"主数据包下载长度不符：{pack['type']}")
+    rows = _read_rows(decrypt_pack(data, pack["crypto_key"]), table, schema)
+    write_atomic(path, data)
+    return rows
+
+
+def _read_rows(plain: bytes, table: str, schema: dict[int, str]) -> list[dict]:
     # Python 3.10 needs a file. Use the system temp directory so SQLite does not
     # have to interpret the extended-length Windows path of the download cache.
     with tempfile.TemporaryDirectory(prefix="master-") as temporary:
@@ -333,14 +337,19 @@ def read_table(client, pack: dict, schema: dict[int, str], cache_root: Path) -> 
         uri = database.resolve().as_uri()
         if uri.startswith("file://") and not uri.startswith("file:///"):
             uri = "file:////" + uri.removeprefix("file://")  # UNC shares use an empty SQLite URI authority.
-        connection = sqlite3.connect(uri + "?mode=ro", uri=True)
         try:
-            rows = []
-            for row_id, blob in connection.execute(f'SELECT id, data FROM "{table}"'):
-                row = _strings(blob, schema)
-                if row.get("id") != row_id:
-                    raise ValueError(f"主数据记录 ID 不符：{table} / {row_id}")
-                rows.append(row)
-            return rows
-        finally:
-            connection.close()
+            connection = sqlite3.connect(uri + "?mode=ro", uri=True)
+            try:
+                rows = []
+                for row_id, blob in connection.execute(f'SELECT id, data FROM "{table}"'):
+                    if not isinstance(row_id, str) or not isinstance(blob, bytes):
+                        raise ValueError(f"主数据行格式无效：{table}")
+                    row = _strings(blob, schema)
+                    if row.get("id") != row_id:
+                        raise ValueError(f"主数据记录 ID 不符：{table} / {row_id}")
+                    rows.append(row)
+                return rows
+            finally:
+                connection.close()
+        except sqlite3.DatabaseError as error:
+            raise ValueError(f"主数据 SQLite 表无效：{table}（{error}）") from error

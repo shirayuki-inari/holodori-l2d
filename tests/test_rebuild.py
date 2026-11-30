@@ -1,4 +1,5 @@
 import json
+import struct
 from pathlib import Path
 
 import pytest
@@ -52,6 +53,23 @@ def test_rebuild_keeps_texture_bytes_and_expressions(tmp_path):
         rebuild(model_dir, out)
 
 
+def test_failed_forced_rebuild_does_not_replace_existing_files(tmp_path):
+    model_dir = tmp_path / "live2d_mdl_04016-uniq-0079-00"
+    model_dir.mkdir()
+    source = model_dir / "model.json"
+    texture = model_dir / "texture.png"
+    texture.write_bytes(b"original texture")
+    source.write_text(json.dumps({"m_Name": "model", "_bytes": list(b"MOC3original")}), encoding="utf-8")
+    out = tmp_path / "output"
+    rebuild(model_dir, out)
+    original = {path.relative_to(out): path.read_bytes() for path in out.rglob("*") if path.is_file()}
+
+    source.write_text(json.dumps({"m_Name": "model", "_bytes": list(b"MOC3new")}), encoding="utf-8")
+    texture.unlink()
+    with pytest.raises(ValueError, match="未找到纹理"):
+        rebuild(model_dir, out, force=True)
+    assert {path.relative_to(out): path.read_bytes() for path in out.rglob("*") if path.is_file()} == original
+
 def test_physics_converts_forces_and_output_scales():
     from holodori_l2d.rebuild import _physics_json
 
@@ -84,8 +102,8 @@ def test_physics_converts_forces_and_output_scales():
     assert setting["Vertices"][0]["Position"] == {"X": 1, "Y": 2}
 
 
-def test_streamed_curve_round_trips_to_bezier(tmp_path, monkeypatch):
-    import struct
+@pytest.mark.parametrize("offset", [0, 5])
+def test_streamed_curve_round_trips_to_bezier(tmp_path, monkeypatch, offset):
     import sys
     import zlib
     from types import SimpleNamespace
@@ -94,12 +112,12 @@ def test_streamed_curve_round_trips_to_bezier(tmp_path, monkeypatch):
 
     # v(t) = 2t³ - t² + 3t + 4, for t from 0 to 2.
     coefficients = (2.0, -1.0, 3.0, 4.0)
-    packed = (struct.pack("<fiiffff", 0, 1, 0, *coefficients)
-              + struct.pack("<fiiffff", 2, 1, 0, 0, 0, 0, 22)
+    packed = (struct.pack("<fiiffff", offset, 1, 0, *coefficients)
+              + struct.pack("<fiiffff", offset + 2, 1, 0, 0, 0, 0, 22)
               + struct.pack("<fi", float("inf"), 0))
     words = list(struct.unpack(f"<{len(packed) // 4}I", packed))
     frames = _streamed_frames(words)
-    assert [time for time, _keys in frames] == [0.0, 2.0]
+    assert [time for time, _keys in frames] == [offset, offset + 2]
     assert frames[0][1][0] == (4.0, coefficients)
 
     parameter = "Parameters/ParamAngleX"
@@ -107,7 +125,7 @@ def test_streamed_curve_round_trips_to_bezier(tmp_path, monkeypatch):
         "m_Name": "synthetic", "m_SampleRate": 30,
         "m_ClipBindingConstant": {"genericBindings": [{"path": zlib.crc32(parameter.encode())}]},
         "m_MuscleClip": {
-            "m_StartTime": 0, "m_StopTime": 2, "m_LoopTime": 0,
+            "m_StartTime": offset, "m_StopTime": offset + 2, "m_LoopTime": 0,
             "m_Clip": {"data": {
                 "m_StreamedClip": {"data": words, "curveCount": 1},
                 "m_DenseClip": {"m_CurveCount": 0}, "m_ConstantClip": {"data": []},
@@ -149,6 +167,12 @@ def test_streamed_curve_round_trips_to_bezier(tmp_path, monkeypatch):
         t = 2 * u
         assert bezier(u, t0, t1, t2, t3) == pytest.approx(t, abs=1e-5)
         assert bezier(u, v0, v1, v2, v3) == pytest.approx(2*t**3 - t**2 + 3*t + 4, abs=1e-5)
+
+    streamed = clip["m_MuscleClip"]["m_Clip"]["data"]["m_StreamedClip"]
+    invalid = struct.pack("<fiiffff", offset, 1, -1, *coefficients)
+    streamed["data"] = list(struct.unpack("<7I", invalid))
+    with pytest.raises(ValueError, match="动作流曲线索引无效"):
+        _motion_json(bundle)
 
 
 def test_duplicate_motion_names_get_distinct_files(monkeypatch):

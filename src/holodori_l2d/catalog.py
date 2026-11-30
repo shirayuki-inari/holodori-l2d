@@ -12,7 +12,7 @@ from pathlib import Path
 import httpx
 
 from . import master
-from .util import cache_dir, filesystem_path, json_bytes, status, write_atomic
+from .util import cache_dir, filesystem_path, json_bytes, path_lock, status, write_atomic
 
 
 CATALOG_FILENAME = "octo_list.json"
@@ -71,7 +71,7 @@ def cache_paths(root: Path | None, override: Path | None = None) -> tuple[Path, 
 def read_cached(path: Path) -> Catalog | None:
     try:
         return Catalog.load(path)
-    except (FileNotFoundError, ValueError):
+    except (OSError, ValueError):
         return None
 
 
@@ -153,10 +153,12 @@ def load_catalog(path: Path, wanted: Iterable[str] = (), *, refreshable: bool = 
 
     status.update("更新游戏资源索引……")
     updated = _fetch()
-    if cached is not None and updated.revisionId < cached.revisionId:
-        updated = cached
-    if updated.revisionId < min_revision:
-        raise RuntimeError(f"资源索引版本 {updated.revisionId} 低于卡牌目录版本 {min_revision}")
-    if updated is not cached:
-        write_atomic(path, json_bytes(asdict(updated)))
-    return updated
+    with path_lock(path):
+        current = read_cached(path)
+        if current is not None and updated.revisionId < current.revisionId:
+            updated = current
+        if updated.revisionId < min_revision:
+            raise RuntimeError(f"资源索引版本 {updated.revisionId} 低于卡牌目录版本 {min_revision}")
+        if updated is not current:
+            write_atomic(path, json_bytes(asdict(updated)))
+        return updated

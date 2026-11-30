@@ -126,7 +126,7 @@ def test_current_catalog_updates_cached_card_availability_offline(tmp_path, monk
     master_root.mkdir()
     path = master_root / "cards-chs.json"
     cached = {"schema_version": search.SCHEMA_VERSION, "language": "chs", "catalog_revision": 3,
-              "cards": rows, "models": [rows[0]]}
+              "master_version": "fixture", "fetched_at": "today", "cards": rows, "models": [rows[0]]}
     path.write_text(json.dumps(cached), encoding="utf-8")
     filename = tmp_path / catalog.CATALOG_FILENAME
     filename.write_text(json.dumps({
@@ -145,3 +145,23 @@ def test_current_catalog_updates_cached_card_availability_offline(tmp_path, monk
     custom.write_text(json.dumps({"revisionId": 3, "assetBundles": [{"name": card_model}]}), encoding="utf-8")
     assert search.load_index(master_root, catalog_path=custom)["cards"][0]["model_exists"]
     assert json.loads(path.read_text(encoding="utf-8")) == cached
+
+
+def test_override_refresh_does_not_replace_default_card_index(tmp_path, monkeypatch):
+    default = tmp_path / "cards-chs.json"
+    original = {"schema_version": 3, "language": "chs", "catalog_revision": 120,
+                "master_version": "fixture", "fetched_at": "today", "cards": []}
+    default.write_text(json.dumps(original), encoding="utf-8")
+    override = tmp_path / "custom.json"
+    override.write_text(json.dumps({"revisionId": 1, "assetBundles": []}), encoding="utf-8")
+
+    def refresh(path, _cache_root, _language, _app_version, snapshot):
+        data = {**original, "catalog_revision": snapshot.revisionId}
+        util.write_atomic(path, util.json_bytes(data))
+        return data
+
+    monkeypatch.setattr(search, "_fetch_index", refresh)
+    assert search.load_index(tmp_path, catalog_path=override, refresh=True)["catalog_revision"] == 1
+    (tmp_path / catalog.CATALOG_FILENAME).mkdir()  # An unreadable implicit catalog still permits offline search.
+    assert search.load_index(tmp_path)["catalog_revision"] == 120
+    assert json.loads(default.read_text(encoding="utf-8")) == original

@@ -2,6 +2,7 @@ import builtins
 import hashlib
 import json
 import sys
+import threading
 import types
 import zipfile
 from pathlib import Path
@@ -31,15 +32,17 @@ def test_unitypy_loads_before_upstream_extractor(tmp_path, monkeypatch, asset_to
     monkeypatch.setitem(sys.modules, "UnityPy", types.SimpleNamespace(
         config=config, load=lambda _data: types.SimpleNamespace(objects=[]),
     ))
-    called = []
 
     class AssetBundle:
         def __init__(self, source, name):
             assert source.name == name
 
-        def extract(self, destination):
-            called.append(destination)
+        def load(self):
             config.FALLBACK_UNITY_VERSION = "upstream fallback"
+            return types.SimpleNamespace(objects=[types.SimpleNamespace(
+                type=types.SimpleNamespace(name="TextAsset"),
+                read=lambda: types.SimpleNamespace(m_Name="example.txt", m_Script="synthetic"),
+            )])
 
     extractor = "holodori_asset_tools.entrypoint.extract"
     monkeypatch.setitem(sys.modules, extractor, types.SimpleNamespace(
@@ -60,10 +63,19 @@ def test_unitypy_loads_before_upstream_extractor(tmp_path, monkeypatch, asset_to
         with pytest.raises(ValueError, match="缺少 AnimationClip"):
             _motion_json(source)
     else:
-        assets.extract_bundle(source, tmp_path)
-        assert called == [tmp_path]
+        extracted = tmp_path / "extracted"
+        assets.extract_bundle(source, extracted)
+        assert (extracted / "bundle" / "example.txt").read_bytes() == b"synthetic"
     assert observed == ["UnityPy", extractor]
     assert config.FALLBACK_UNITY_VERSION == "previous"
+
+
+def test_extract_objects_rejects_invalid_file_names(tmp_path):
+    obj = types.SimpleNamespace(type=types.SimpleNamespace(name="TextAsset"),
+                                read=lambda: types.SimpleNamespace(m_Name="invalid:name", m_Script="fixture"))
+    with pytest.raises(ValueError, match="无效或不安全"):
+        assets._extract_objects([obj], tmp_path.resolve())
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("long_paths", [False, True], ids=["regular-paths", "long-paths"])
@@ -89,6 +101,7 @@ def test_prepare_offline_with_synthetic_assets(tmp_path, monkeypatch, asset_tool
         for _, path in jobs:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"synthetic bundle")
+        return {path: hashlib.sha256(b"synthetic bundle").hexdigest() for _, path in jobs}
 
     def fake_extract(source, destination):
         folder = destination / source.name
@@ -261,6 +274,38 @@ def test_cdn_disconnect_retries_only_interrupted_download(tmp_path, monkeypatch,
     assert {file.name: file.read_bytes() for file in tmp_path.iterdir()} == dict.fromkeys(names, payload)
 
 
+def test_cancelled_download_does_not_publish_partial_bundle(tmp_path, monkeypatch, asset_tools):
+    import httpx
+
+    receiving = threading.Event()
+    release = threading.Event()
+    chunk = b"A" * (64 * 1024)
+
+    class BlockedStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield chunk
+            receiving.set()
+            assert release.wait(5)
+            yield b"END"
+
+    class Client(httpx.Client):
+        def close(self):
+            release.set()
+            super().close()
+
+    def interrupt(*_args, **_kwargs):
+        assert receiving.wait(5)
+        raise KeyboardInterrupt
+
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, stream=BlockedStream()))
+    monkeypatch.setattr(assets.httpx, "Client", lambda **options: Client(transport=transport, **options))
+    monkeypatch.setattr(assets, "wait", interrupt)
+    entry = AssetEntry("bundle", url="https://cdn.test/bundle", size=len(chunk) + 3)
+    with pytest.raises(KeyboardInterrupt):
+        assets._fetch_bundles([(entry, tmp_path / "bundle")])
+    assert not list(tmp_path.iterdir())
+
+
 def test_large_bundle_streams_to_cache_and_does_not_retry_disk_errors(tmp_path, monkeypatch, asset_tools):
     import httpx
 
@@ -314,6 +359,7 @@ def test_newer_catalog_invalidates_same_named_bundle(tmp_path, monkeypatch):
             downloads.append(entry.md5)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(entry.md5, encoding="utf-8")
+        return {path: hashlib.sha256(entry.md5.encode()).hexdigest() for entry, path in jobs}
 
     monkeypatch.setattr(assets, "_fetch_bundles", fetch)
     old = catalog.load_catalog(filename, ["model"], refreshable=True, min_revision=4)
@@ -326,6 +372,102 @@ def test_newer_catalog_invalidates_same_named_bundle(tmp_path, monkeypatch):
     assert refreshes == [5] and downloads == ["old", "new"]
     assert old_path.read_text(encoding="utf-8") == "old"
     assert new_path.read_text(encoding="utf-8") == "new"
+
+
+def test_corrupt_download_is_replaced_on_cache_hit(tmp_path, monkeypatch):
+    snapshot = AssetCatalog(1, [AssetEntry("bundle", size=4)])
+    calls = []
+
+    def fetch(jobs):
+        for _, path in jobs:
+            calls.append(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"test")
+        return {path: hashlib.sha256(b"test").hexdigest() for _, path in jobs}
+
+    monkeypatch.setattr(assets, "_fetch_bundles", fetch)
+    path = assets.download(tmp_path, snapshot, ["bundle"])["bundle"]
+    path.write_bytes(b"oops")
+    assets.download(tmp_path, snapshot, ["bundle"])
+    assert calls == [path, path]
+    assert path.read_bytes() == b"test"
+
+
+def test_model_only_alias_preserves_card_ownership(tmp_path):
+    destination = tmp_path.resolve() / "export"
+    asset_id = "04016-uniq-0079-00"
+    card_id = "card-04016-5-uniq-0079-00"
+
+    def publish(owner):
+        staged = tmp_path.resolve() / "stage"
+        staged.mkdir(exist_ok=True)
+        model = staged / "model.model3.json"
+        model.write_text("{}", encoding="utf-8")
+        export.publish_export(staged, destination, [model.name], model,
+                              {"export_id": owner, "asset_id": asset_id, "files": [model.name]}, force=False)
+
+    publish(card_id)
+    publish(f"live2d_mdl_{asset_id}")
+    assert export_owner(destination) == card_id
+    with pytest.raises(ValueError, match="属于其他导出"):
+        export.check_destination(destination, "card-04016-4-uniq-0079-00", asset_id=asset_id, force=False)
+
+
+def test_direct_card_uses_cached_reward_model_without_optional_thumbnail(tmp_path, monkeypatch, asset_tools):
+    model_id = "04016-uniq-0080-00"
+    bundle = f"live2d_mdl_{model_id}"
+    card_id = "04016-5-uniq-0079-00"
+    cache = tmp_path / "cache"
+    master = cache / "master"
+    master.mkdir(parents=True)
+    (master / "cards-cht.json").write_text(json.dumps({
+        "language": "cht", "schema_version": 3, "catalog_revision": 1, "master_version": "fixture",
+        "fetched_at": "today",
+        "cards": [{"card_id": "card-" + card_id, "name": "Card", "character_id": "chr-04016",
+                   "resource_name": bundle, "model_exists": True}],
+    }), encoding="utf-8")
+    (cache / "octo_list.json").write_text(json.dumps({
+        "revisionId": 1, "assetBundles": [{"name": bundle}],
+    }), encoding="utf-8")
+    monkeypatch.setattr(catalog, "_fetch", lambda: pytest.fail("Expected cached catalog"))
+    selected = []
+
+    def download(_root, _catalog, names):
+        selected.extend(names)
+        raise RuntimeError("stop after checking selected bundles")
+
+    monkeypatch.setattr(assets, "download", download)
+    with pytest.raises(RuntimeError, match="stop after checking"):
+        export.prepare(card_id, cache_root=cache, output_root=tmp_path / "output")
+    assert selected == [bundle]
+
+
+def test_batch_json_excludes_progress_and_keeps_batch_zip_name(tmp_path, monkeypatch, capsys):
+    batch = tmp_path / "batch.txt"
+    batch.write_text("04016-uniq-0079-00 model\n", encoding="utf-8")
+    folder = tmp_path / "model"
+    folder.mkdir()
+    (folder / "model.moc3").write_bytes(b"model")
+    monkeypatch.setattr(cli, "prepare", lambda *_args, **_kwargs: {"output_dir": str(folder)})
+    monkeypatch.setattr(sys, "argv", ["holodori-l2d", "--batch", str(batch), "-o", str(tmp_path), "--json", "--zip"])
+    cli.main()
+    output = capsys.readouterr()
+    result = json.loads(output.out)
+    assert result["succeeded"] == 1 and Path(result["zip"]).name == "batch.zip"
+    assert "已保存" in output.err
+
+
+def test_scripted_interrupt_returns_130(tmp_path, monkeypatch, capsys):
+    def interrupt(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "prepare", interrupt)
+    monkeypatch.setattr(sys, "argv", ["holodori-l2d", "04016-uniq-0079-00", "--json", "-o", str(tmp_path)])
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    output = capsys.readouterr()
+    assert error.value.code == 130
+    assert output.out == "" and "已取消" in output.err
 
 
 def test_prepare_rejects_directory_owned_by_another_export(tmp_path, monkeypatch):
@@ -407,3 +549,34 @@ def test_force_takes_ownership_without_using_foreign_cleanup_record(tmp_path):
     assert removed == []
     assert (destination / "foreign.moc3").read_bytes() == b"preserve"
     assert export_owner(destination) == "next"
+
+
+def test_failed_rollback_keeps_backup_and_restores_other_files(tmp_path, monkeypatch):
+    destination = tmp_path.resolve() / "out"
+    destination.mkdir()
+    for name in ("first.moc3", "second.moc3"):
+        (destination / name).write_bytes(b"original")
+    staged = tmp_path.resolve() / "stage"
+    staged.mkdir()
+    files = ["first.moc3", "second.moc3"]
+    for name in files:
+        (staged / name).write_bytes(b"new")
+    model = staged / "model.model3.json"
+    model.write_text("{}", encoding="utf-8")
+    files.append(model.name)
+    real_replace = Path.replace
+
+    def replace(path, target):
+        if path == staged / ".holodori-model.json":
+            raise OSError("record write failed")
+        if path.parent.name.startswith(".holodori-backup-") and path.name == "second.moc3":
+            raise PermissionError("restore blocked")
+        return real_replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", replace)
+    with pytest.raises(RuntimeError, match="备份保留在"):
+        export.publish_export(staged, destination, files, model, {"export_id": "test", "files": files}, force=True)
+    assert (destination / "first.moc3").read_bytes() == b"original"
+    assert (destination / "second.moc3").read_bytes() == b"new"
+    backups, = tmp_path.glob(".holodori-backup-*")
+    assert (backups / "second.moc3").read_bytes() == b"original"

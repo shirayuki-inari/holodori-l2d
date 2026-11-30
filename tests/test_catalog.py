@@ -1,4 +1,6 @@
 import hashlib
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -46,3 +48,27 @@ def test_octo_catalog_uses_current_config_and_preserves_download_metadata(tmp_pa
     ]
     assert catalog.load_catalog(path, [model]) == snapshot
     assert len(requests) == 3
+
+
+def test_slower_refresh_does_not_overwrite_newer_catalog(tmp_path, monkeypatch):
+    path = tmp_path / catalog.CATALOG_FILENAME
+    first_started = threading.Event()
+    release_first = threading.Event()
+
+    def fetch():
+        if threading.current_thread() is threading.main_thread():
+            return catalog.Catalog(122)
+        first_started.set()
+        assert release_first.wait(5)
+        return catalog.Catalog(121)
+
+    monkeypatch.setattr(catalog, "_fetch", fetch)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(catalog.load_catalog, path, refresh=True)
+        try:
+            assert first_started.wait(5)
+            assert catalog.load_catalog(path, refresh=True).revisionId == 122
+        finally:
+            release_first.set()
+        assert first.result().revisionId == 122
+    assert catalog.Catalog.load(path).revisionId == 122

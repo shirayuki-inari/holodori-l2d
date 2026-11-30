@@ -12,6 +12,7 @@ import json
 import math
 import re
 import struct
+import tempfile
 import warnings
 import zlib
 from collections import deque
@@ -24,7 +25,8 @@ from ijson.common import ObjectBuilder
 
 from .assets import unity_loading
 from .naming import validate_name
-from .util import filesystem_path, use_utf8_stdio, write_checked
+from .publication import check_output_folder, publish_files
+from .util import filesystem_path, path_lock, use_utf8_stdio, write_checked
 
 
 BLENDS = {0: "Overwrite", 1: "Add", 2: "Multiply"}
@@ -178,13 +180,16 @@ def _motion_json(bundle_path: Path) -> tuple[str, dict]:
     streamed = data["m_StreamedClip"]
     dense = data["m_DenseClip"]
     constants = data["m_ConstantClip"]["data"]
-    duration = muscle["m_StopTime"] - muscle["m_StartTime"]
+    start_time = muscle["m_StartTime"]
+    duration = muscle["m_StopTime"] - start_time
     if duration <= 0:
         raise ValueError(f"动作时长无效：{bundle_path}")
     keys_by_index: dict[int, list[tuple[float, float, tuple[float, ...]]]] = {}
     for time, keys in _streamed_frames(streamed["data"]):
         for index, (value, coefficients) in keys.items():
-            keys_by_index.setdefault(index, []).append((time, value, coefficients))
+            if not 0 <= index < streamed["curveCount"]:
+                raise ValueError(f"动作流曲线索引无效：{index}")
+            keys_by_index.setdefault(index, []).append((time - start_time, value, coefficients))
 
     # Unity stores dense curves as consecutive samples, and constants after
     # streamed+dense binding indices. Most Holodori clips use all three kinds.
@@ -192,7 +197,7 @@ def _motion_json(bundle_path: Path) -> tuple[str, dict]:
     for index in range(dense_count):
         samples = [
             (
-                dense["m_BeginTime"] + frame / dense["m_SampleRate"],
+                dense["m_BeginTime"] - start_time + frame / dense["m_SampleRate"],
                 dense["m_SampleArray"][frame * dense_count + index],
                 None,
             )
@@ -209,7 +214,7 @@ def _motion_json(bundle_path: Path) -> tuple[str, dict]:
     segment_count = 0
     point_count = 0
     for index, keyframes in sorted(keys_by_index.items()):
-        if index >= len(bindings):
+        if not 0 <= index < len(bindings):
             raise ValueError(f"动作曲线索引超出绑定表：{index}")
         name = path_to_name.get(bindings[index]["path"])
         if name is None:
@@ -266,7 +271,7 @@ def _motion_json(bundle_path: Path) -> tuple[str, dict]:
     return clip["m_Name"], motion
 
 
-@functools.lru_cache(maxsize=None)
+@functools.lru_cache(maxsize=128)
 def _cached_motion(path: Path, mtime_ns: int, size: int) -> tuple[str, dict]:
     return _motion_json(path)
 
@@ -385,14 +390,13 @@ def _read_model_json(path: Path) -> tuple[str | None, bytearray | None, dict | N
     return name, moc, rig
 
 
-def rebuild(
+def build_model(
     model_dir: Path,
     output_dir: Path,
     *,
     motion_bundles: list[Path] | None = None,
     motion_directory: Path | None = None,
     motion_pattern: str = "live2d_mot_*",
-    force: bool = False,
     model_name: str | None = None,
 ) -> dict:
     model_dir = filesystem_path(model_dir)
@@ -407,7 +411,7 @@ def rebuild(
     files: list[str] = []
 
     def write(relative: str, data: bytes | bytearray) -> None:
-        write_checked(output_dir / relative, data, force=force)
+        write_checked(output_dir / relative, data, force=False)
         files.append(relative)
 
     def write_json(relative: str, value: object) -> None:
@@ -476,6 +480,32 @@ def rebuild(
         "motions": sum(map(len, motions.values())),
         "files": files,
     }
+
+
+def rebuild(
+    model_dir: Path,
+    output_dir: Path,
+    *,
+    motion_bundles: list[Path] | None = None,
+    motion_directory: Path | None = None,
+    motion_pattern: str = "live2d_mot_*",
+    force: bool = False,
+    model_name: str | None = None,
+) -> dict:
+    native_output = filesystem_path(output_dir)
+    if native_output.is_symlink():
+        raise ValueError(f"输出路径不是普通目录：{output_dir}")
+    destination = native_output.resolve()
+    check_output_folder(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".holodori-rebuild-", dir=destination.parent) as temporary:
+        staged = Path(temporary) / "model"
+        summary = build_model(model_dir, staged, motion_bundles=motion_bundles,
+                              motion_directory=motion_directory, motion_pattern=motion_pattern, model_name=model_name)
+        with path_lock(destination, timeout=0):
+            publish_files(staged, destination, summary["files"], force=force)
+    summary["model"] = str(output_dir / Path(summary["model"]).name)
+    return summary
 
 
 def main() -> None:

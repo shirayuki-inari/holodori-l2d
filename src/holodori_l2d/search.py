@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import unicodedata
@@ -128,39 +129,82 @@ def _current_models(index: dict, snapshot: catalog.Catalog) -> dict:
     return {**index, "cards": cards, "models": current, "catalog_revision": snapshot.revisionId}
 
 
+def _index_path(root: Path, language: str, override: Path | None = None) -> Path:
+    if override is None:
+        return root / f"cards-{language}.json"
+    key = hashlib.sha256(str(override.resolve()).encode("utf-8")).hexdigest()
+    return root / f"cards-{language}-{key}.json"
+
+
+def _valid_row(row: object, *, card: bool) -> bool:
+    if not isinstance(row, dict):
+        return False
+    if not all(isinstance(row.get(key), str) and row[key] for key in ("name", "character_id")):
+        return False
+    if not all(key in row and (row[key] is None or isinstance(row[key], str))
+               for key in ("card_id", "resource_name")):
+        return False
+    return (all(row.get(key) is None or isinstance(row[key], str) for key in ("character", "character_en"))
+            and isinstance(row.get("model_exists"), bool)
+            and bool(row["card_id"] if card else row["resource_name"]))
+
+
+def _read_index(path: Path, language: str) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if (not isinstance(data, dict) or data.get("language") != language
+            or type(data.get("schema_version")) is not int or data["schema_version"] not in READABLE_SCHEMAS
+            or not isinstance(data.get("master_version"), str) or not isinstance(data.get("fetched_at"), str)
+            or type(data.get("catalog_revision")) is not int or data["catalog_revision"] < 0):
+        return {}
+    cards, models = data.get("cards"), data.get("models", [])
+    if (isinstance(cards, list) and all(_valid_row(row, card=True) for row in cards)
+            and isinstance(models, list) and all(_valid_row(row, card=False) for row in models)):
+        return data
+    return {}
+
+
+def cached_card(root: Path, card_id: str, language: str, override: Path | None = None) -> dict | None:
+    """Resolve a card from master data already on disk, without a network request."""
+    wanted = card_id.removeprefix("card-")
+    for current in dict.fromkeys([language, *LANGUAGES]):
+        scopes = (override, None) if override is not None else (None,)
+        for scope in scopes:
+            cached = _read_index(_index_path(root, current, scope), current)
+            for row in cached.get("cards", []):
+                if row["card_id"].removeprefix("card-") == wanted:
+                    return row
+    return None
+
+
 def load_index(cache_root: Path, *, language: str = "chs", refresh: bool = False,
                app_version: str = master.APP_VERSION, catalog_path: Path | None = None) -> dict:
     if language not in LANGUAGES:
         raise ValueError("语言应为 chs 或 cht")
     cache_root = filesystem_path(cache_root)
-    path = cache_root / f"cards-{language}.json"
     catalog_root = cache_root.parent if cache_root.name == "master" else cache_root
     catalog_file = filesystem_path(catalog_path) if catalog_path is not None else catalog_root / catalog.CATALOG_FILENAME
-    cached = {}
-    if path.exists() and not refresh:
-        try:
-            value = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            value = None
-        if (isinstance(value, dict) and isinstance(value.get("schema_version"), int)
-                and all(isinstance(rows, list) and all(isinstance(row, dict) for row in rows)
-                        for rows in (value.get("cards"), value.get("models", [])))):
-            cached = value
-        if cached.get("language") != language:
-            cached = {}
-        elif cached.get("schema_version") == SCHEMA_VERSION:
-            snapshot = (catalog.Catalog.load(catalog_file) if catalog_path is not None
-                        else catalog.read_cached(catalog_file))
-            return _current_models(cached, snapshot) if snapshot is not None else cached
+    path = _index_path(cache_root, language, catalog_file if catalog_path is not None else None)
+    cached = {} if refresh else _read_index(path, language)
+    if not refresh and not cached and catalog_path is not None:
+        cached = _read_index(_index_path(cache_root, language), language)
+    snapshot = catalog.Catalog.load(catalog_file) if catalog_path is not None else None
+    if cached.get("schema_version") == SCHEMA_VERSION:
+        if snapshot is None:
+            snapshot = catalog.read_cached(catalog_file)
+        return _current_models(cached, snapshot) if snapshot is not None else cached
     # Rebuild an old or damaged cache automatically; it is replaced only after success.
     try:
-        snapshot = catalog.load_catalog(catalog_file, refreshable=catalog_path is None, refresh=refresh)
+        if snapshot is None:
+            snapshot = catalog.load_catalog(catalog_file, refresh=refresh)
         return _fetch_index(path, cache_root, language, app_version, snapshot)
     except Exception as error:
-        if catalog_path is not None or cached.get("schema_version") not in READABLE_SCHEMAS:
+        if cached.get("schema_version") not in READABLE_SCHEMAS:
             raise
         print(f"卡牌目录升级失败，暂用旧缓存（部分搜索功能不可用）：{error}", file=sys.stderr)
-        return cached
+        return _current_models(cached, snapshot) if snapshot is not None else cached
 
 
 def _fetch_index(path: Path, cache_root: Path, language: str, app_version: str, snapshot: catalog.Catalog) -> dict:

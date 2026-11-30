@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -13,6 +14,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from filelock import FileLock, Timeout
 from platformdirs import user_cache_path
 
 
@@ -166,22 +168,49 @@ def write_checked(path: Path, data: bytes | bytearray, *, force: bool) -> Path:
     return path
 
 
-def write_zip(destination: Path, folders: Iterable[Path], extra: dict[str, bytes] | None = None) -> Path:
-    """Atomically archive each folder under its own name, plus extra root files."""
-    target = filesystem_path(destination)
-    temporary = _temporary(target.parent, ".zip")
+@contextmanager
+def path_lock(path: Path, *, timeout: float = -1) -> Iterator[None]:
+    """Serialize publishers across processes; the OS releases the lock on exit."""
+    path = filesystem_path(path)
+    directory = path.parent.resolve() / ".holodori-locks"
+    if directory.is_symlink() or directory.resolve() != directory:
+        raise ValueError(f"写入锁目录不是普通目录：{directory}")
+    directory.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha256(path.name.casefold().encode("utf-8")).hexdigest()
+    lock_path = directory / key
+    if lock_path.is_symlink():
+        raise ValueError(f"写入锁路径不是普通文件：{lock_path}")
+    lock = FileLock(str(lock_path), timeout=timeout)
     try:
-        with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as archive:
+        lock.acquire()
+    except Timeout as error:
+        raise ValueError(f"另一个进程正在写入，请稍后重试：{path}") from error
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def write_zip(destination: Path, folders: Iterable[Path], extra: dict[str, bytes] | None = None,
+              *, force: bool) -> bool:
+    """Archive regular files inside each folder and return whether a ZIP was written."""
+    target = filesystem_path(destination)
+    with path_lock(target):
+        if target.is_symlink() or (target.exists() and not target.is_file()):
+            raise ValueError(f"ZIP 输出路径不是普通文件：{destination}")
+        if target.exists() and not force:
+            return False
+        with atomic_destination(target) as temporary, zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as archive:
             for name, data in (extra or {}).items():
                 archive.writestr(name, data)
-            for folder in map(filesystem_path, folders):
+            for source in map(filesystem_path, folders):
+                folder = source.resolve()
+                if source.is_symlink() or not source.is_dir() or folder != source.parent.resolve() / source.name:
+                    raise ValueError(f"ZIP 来源不是普通目录：{source}")
                 for path in sorted(folder.rglob("*")):
-                    if path.is_file():
+                    if not path.is_symlink() and path.is_file() and path.resolve() == path:
                         archive.write(path, f"{folder.name}/{path.relative_to(folder).as_posix()}")
-        temporary.replace(target)
-    finally:
-        temporary.unlink(missing_ok=True)
-    return destination
+    return True
 
 
 def summarize(results: list[dict]) -> dict:

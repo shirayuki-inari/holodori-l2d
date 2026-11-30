@@ -80,15 +80,21 @@ def list_names(root: Path) -> dict[str, Path]:
 
 def read_export_info(folder: Path) -> dict:
     """Read an export's ownership and generated-file record; {} when absent or invalid."""
+    path = filesystem_path(folder) / EXPORT_INFO
     try:
-        data = json.loads((filesystem_path(folder) / EXPORT_INFO).read_text(encoding="utf-8"))
+        if path.is_symlink():
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
 
 
 def export_owner(folder: Path) -> str | None:
-    data = read_export_info(folder)
+    return owner_from_info(read_export_info(folder))
+
+
+def owner_from_info(data: dict) -> str | None:
     for key in ("export_id", "card_id"):
         if isinstance(owner := data.get(key), str) and owner:
             return owner

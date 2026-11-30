@@ -71,6 +71,8 @@ The ZIP is created after every model exports successfully. Updating an existing 
 
 Three forms are accepted: card ID `04016-5-uniq-0079-00`, model ID `04016-uniq-0079-00`, or resource name `live2d_mdl_04016-uniq-0079-00`. The output folder is `live2d_<model ID>` and model files keep their in-game name.
 
+Card IDs use cached official card-to-model mappings when available, including reward costumes. Model IDs and resource names select the model directly.
+
 ### Batch download
 
 A UTF-8 text file with one ID (any of the three forms) and an output folder name per line, separated by the first space or tab. Folder names may contain spaces; lines starting with `#` are comments:
@@ -109,6 +111,7 @@ output/
 - **Icon**: `icon.jpg` is the matching card's thumbnail. If no unique thumbnail is found it is skipped; another card's image is never used.
 - **VTube Studio settings**: `.vtube.json` is created only on the first export and is never rewritten afterwards, even with `--force`, so your VTube Studio settings are preserved.
 - **Overwriting**: existing files with different content cause an error unless `--force` is given; an existing ZIP with the same name is also only updated with `--force`.
+- **ZIP contents**: archives include regular files within the export folders and skip symbolic links.
 - **Re-exporting**: `.holodori-model.json` records the files this tool generated. A re-export deletes files from the previous export that are no longer produced; files you added yourself, `.vtube.json` and `icon.jpg` are never deleted.
 
 ## Options
@@ -121,7 +124,7 @@ output/
 | `-o, --output-root <dir>` | Output folder, default `./output` |
 | `--cache-root <dir>` | Download and search cache, defaults to the system's `holodori-l2d` user cache directory |
 | `--zip` | Also create a ZIP; several models go into one ZIP (toggle with Z in the list) |
-| `--json` | Print detailed results as JSON at the end, for scripts (ID, `--batch`, `--pack-character`) |
+| `--json` | Write detailed JSON results to stdout and progress messages to stderr (ID, `--batch`, `--pack-character`) |
 | `--force` | Overwrite existing output with different content |
 | `--experimental-motions` | **Experimental**: also export candidate motions |
 | `--motion-level <level>` | Motion level for the option above, default `lv05` |

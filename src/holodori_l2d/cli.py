@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 
 import httpx
@@ -67,7 +69,7 @@ def prepare_batch(batch_file: Path, *, make_zip: bool = False, **options: object
     report_summary(summary)
     if make_zip:
         archive = bundle_exports(results, output_dir(options.get("output_root")), batch_file.stem,
-                                 force=bool(options.get("force")))
+                                 force=bool(options.get("force")), single_folder_name=False)
         if archive is not None:
             summary["zip"] = str(archive)
     return summary
@@ -128,43 +130,47 @@ def main() -> None:
         force=args.force,
         make_zip=args.zip,
     )
-    try:
-        direct_id = args.asset_id is not None and _is_id(args.asset_id)
-        if args.refresh and args.catalog is None and (direct_id or args.batch is not None):
-            _, catalog_file = catalog.cache_paths(args.cache_root)
-            catalog.load_catalog(catalog_file, refresh=True)
-        if args.pack_character is not None:
-            from . import search
-            from .character_pack import download_character, resolve_character
-            status.update("正在加载卡牌目录……")
-            index = search.load_index(cache_dir(args.cache_root) / "master", language=args.lang,
-                                      refresh=args.refresh, app_version=args.app_version, catalog_path=args.catalog)
-            result = download_character(resolve_character(index, args.pack_character), index, **options)
-        elif args.batch is not None:
-            result = prepare_batch(args.batch, **options)
-        elif direct_id:
-            with status.scope(args.asset_id):
-                result = prepare(args.asset_id, **options)
-            if not args.json:
-                _report_single(result)
-        else:
-            from .interactive import run
-            result = run(args.asset_id, language=args.lang, character=args.character,
-                         refresh=args.refresh, app_version=args.app_version, **options)
-            if result and result.get("failed"):
-                parser.exit(1)
+    direct_id = args.asset_id is not None and _is_id(args.asset_id)
+    scripted = direct_id or args.batch is not None or args.pack_character is not None
+    with redirect_stdout(sys.stderr) if args.json and scripted else nullcontext():
+        try:
+            if args.refresh and args.catalog is None and (direct_id or args.batch is not None):
+                _, catalog_file = catalog.cache_paths(args.cache_root)
+                catalog.load_catalog(catalog_file, refresh=True)
+            if args.pack_character is not None:
+                from . import search
+                from .character_pack import download_character, resolve_character
+                status.update("正在加载卡牌目录……")
+                index = search.load_index(cache_dir(args.cache_root) / "master", language=args.lang,
+                                          refresh=args.refresh, app_version=args.app_version, catalog_path=args.catalog)
+                result = download_character(resolve_character(index, args.pack_character), index, **options)
+            elif args.batch is not None:
+                result = prepare_batch(args.batch, language=args.lang, **options)
+            elif direct_id:
+                with status.scope(args.asset_id):
+                    result = prepare(args.asset_id, language=args.lang, **options)
+                if not args.json:
+                    _report_single(result)
+            else:
+                from .interactive import run
+                result = run(args.asset_id, language=args.lang, character=args.character,
+                             refresh=args.refresh, app_version=args.app_version, **options)
+                if result and result.get("failed"):
+                    parser.exit(1)
+                return
+        except (KeyboardInterrupt, EOFError):
+            status.print("\n已取消。")
+            if scripted:
+                parser.exit(130)
             return
-    except (KeyboardInterrupt, EOFError):
-        status.print("\n已取消。")
-        return
-    except ModuleNotFoundError as error:
-        if error.name not in {"holodori_asset_tools", "UnityPy", "PIL", "cricodecs", "fmod_toolkit", "pyfmodex"}:
-            raise
-        status.clear()
-        parser.exit(1, f"缺少资源依赖 {error.name}，请按 README 的安装命令安装 [assets]。\n")
-    except (ValueError, RuntimeError, OSError, httpx.HTTPError) as error:
-        status.clear()
-        parser.exit(1, f"错误：{error}\n")
+        except ModuleNotFoundError as error:
+            if error.name not in {"holodori_asset_tools", "UnityPy", "PIL", "cricodecs", "fmod_toolkit", "pyfmodex"}:
+                raise
+            status.clear()
+            parser.exit(1, f"缺少资源依赖 {error.name}，请按 README 的安装命令安装 [assets]。\n")
+        except (ValueError, RuntimeError, OSError, httpx.HTTPError) as error:
+            status.clear()
+            parser.exit(1, f"错误：{error}\n")
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     if result.get("failed"):

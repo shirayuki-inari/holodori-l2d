@@ -9,7 +9,7 @@ from pathlib import Path
 from .export import download_cards
 from .naming import candidates, card_filename, list_names
 from .search import character_label, normalize
-from .util import display_path, filesystem_path, json_bytes, output_dir, status, without_windows_prefix, write_zip
+from .util import display_path, filesystem_path, json_bytes, output_dir, path_lock, status, without_windows_prefix, write_zip
 
 
 MANIFEST = "holodori-character.json"
@@ -41,7 +41,7 @@ def _archive_owner(path: Path) -> str | None:
         with zipfile.ZipFile(path) as archive:
             data = json.loads(archive.read(MANIFEST))
         return data.get("character_id") if data.get("type") == PACK_TYPE else None
-    except (OSError, ValueError, KeyError, AttributeError, zipfile.BadZipFile):
+    except (OSError, ValueError, KeyError, AttributeError, RuntimeError, zipfile.BadZipFile):
         return None
 
 
@@ -52,7 +52,7 @@ def _archive_path(root: Path, character_id: str, name: str) -> Path:
         path = existing.get((stem + ".zip").casefold())
         if path is None:
             return root / (stem + ".zip")
-        if path.is_file() and _archive_owner(path) == character_id:
+        if not path.is_symlink() and path.is_file() and _archive_owner(path) == character_id:
             return path
     raise AssertionError("unreachable")
 
@@ -61,9 +61,6 @@ def make_character_zip(root: Path, character_id: str, name: str,
                        results: list[dict], index: dict, *, force: bool = False) -> Path:
     root = filesystem_path(root)
     root.mkdir(parents=True, exist_ok=True)
-    destination = _archive_path(root, character_id, name)
-    if destination.exists() and not force:
-        return destination
     folders = [filesystem_path(Path(item["result"]["output_dir"])) for item in results]
     if len({p.name.casefold() for p in folders}) != len(folders):
         raise ValueError("角色整包内的模型目录名重复")
@@ -76,7 +73,14 @@ def make_character_zip(root: Path, character_id: str, name: str,
         "models": [{"name": item["name"], "model_id": item["result"]["asset_id"], "folder": folder.name}
                    for item, folder in zip(results, folders, strict=True)],
     }
-    return write_zip(destination, folders, {MANIFEST: json_bytes(manifest)})
+    with path_lock(root / ".character-packs"):
+        while True:
+            destination = _archive_path(root, character_id, name)
+            existing = _archive_owner(destination) == character_id
+            if write_zip(destination, folders, {MANIFEST: json_bytes(manifest)}, force=force and existing):
+                return destination
+            if _archive_owner(destination) == character_id:
+                return destination
 
 
 def character_models(index: dict, character_id: str) -> list[dict]:
