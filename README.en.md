@@ -119,7 +119,7 @@ output/
 | `--character <name or number>` | Filter search results by character |
 | `--refresh` | Update the card catalog, or refresh the download index in ID and batch modes |
 | `-o, --output-root <dir>` | Output folder, default `./output` |
-| `--cache-root <dir>` | Download cache, default `./input/.holodori_assets` |
+| `--cache-root <dir>` | Download and search cache, defaults to the system's `holodori-l2d` user cache directory |
 | `--zip` | Also create a ZIP; several models go into one ZIP (toggle with Z in the list) |
 | `--json` | Print detailed results as JSON at the end, for scripts (ID, `--batch`, `--pack-character`) |
 | `--force` | Overwrite existing output with different content |
@@ -150,7 +150,11 @@ For experimental motion conversion, pass the original `live2d_mot_*` Unity bundl
 
 ## Data sources and privacy
 
-Card search reads master data and the model list from the game's official APIs. Downloads use [holodori-asset-tools](https://github.com/HolodoriDB/holodori-asset-tools) to refresh the asset index and extract assets. Refreshing the download index reads client version and Octo configuration from HolodoriDB's GitHub repository before requesting the index from the official API. No game account or login is needed. Search data is cached in `input/.holodori_assets/master/`, so later searches work offline.
+Card search reads master data and the model list from the game's official APIs. Downloads use [holodori-asset-tools](https://github.com/HolodoriDB/holodori-asset-tools) to refresh the asset index and extract assets. Refreshing the download index reads client version and Octo configuration from HolodoriDB's GitHub repository before requesting the index from the official API. No game account or login is needed.
+
+Downloads and searches share a cache across working directories. The default is `%LOCALAPPDATA%\holodori-l2d\Cache` on Windows, `~/Library/Caches/holodori-l2d` on macOS, and `$XDG_CACHE_HOME/holodori-l2d` on Linux (defaults to `~/.cache/holodori-l2d`). The `master/` subdirectory stores the data used for offline searches.
+
+Reuse an existing project cache with `holodori-l2d --cache-root ./input/.holodori_assets`. When calling `holodori-l2d-search` directly, pass the search cache directory itself to `--cache-root`, for example `./input/.holodori_assets/master`.
 
 ## Development
 

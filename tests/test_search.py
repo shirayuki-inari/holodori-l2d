@@ -1,6 +1,8 @@
+import json
+
 import pytest
 
-from holodori_l2d import search
+from holodori_l2d import cli, search, util
 
 
 @pytest.fixture
@@ -75,3 +77,40 @@ def test_refresh_replaces_invalid_cache_and_keeps_cards_missing_translation(tmp_
     assert index["cards"][-1]["name"] == "card-d"
     assert index["models"][-1]["card_id"] == "card-d"
     assert search.load_index(tmp_path) == index
+
+
+def test_search_and_download_use_shared_user_cache(tmp_path, monkeypatch, capsys):
+    user_cache = tmp_path / "user-cache"
+
+    def user_cache_path(name, *, appauthor):
+        assert name == "holodori-l2d" and appauthor is False
+        return user_cache
+
+    def store_index(directory, version):
+        directory.mkdir(parents=True)
+        index = {
+            "language": "chs", "schema_version": search.SCHEMA_VERSION,
+            "master_version": version, "catalog_revision": 42, "fetched_at": "today", "cards": [],
+        }
+        (directory / "cards-chs.json").write_text(json.dumps(index), encoding="utf-8")
+
+    monkeypatch.setattr(util, "user_cache_path", user_cache_path)
+    monkeypatch.setattr(search, "_fetch_index", lambda *args: pytest.fail("Expected an offline cache hit"))
+    monkeypatch.setattr(search.sys, "argv", ["holodori-l2d-search", "synthetic"])
+    store_index(user_cache / "master", "shared")
+    for name in ("first", "second"):
+        workspace = tmp_path / name
+        workspace.mkdir()
+        monkeypatch.chdir(workspace)
+        cache_root, catalog = cli._cache_paths(None, None)
+        assert util.without_windows_prefix(cache_root) == user_cache.resolve()
+        assert catalog == cache_root / "octo_list.json"
+        search.main()
+        assert json.loads(capsys.readouterr().out)["master_version"] == "shared"
+
+    legacy = workspace / "input" / ".holodori_assets"
+    store_index(legacy / "master", "legacy")
+    assert util.cache_dir(legacy) == legacy
+    search.sys.argv.extend(["--cache-root", str(legacy / "master")])
+    search.main()
+    assert json.loads(capsys.readouterr().out)["master_version"] == "legacy"

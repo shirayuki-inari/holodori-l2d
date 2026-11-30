@@ -117,7 +117,7 @@ output/
 | `--character <名称或编号>` | 按角色筛选搜索结果 |
 | `--refresh` | 更新卡牌目录。ID 或批量模式下刷新下载用的资源索引 |
 | `-o, --output-root <目录>` | 输出目录，默认 `./output` |
-| `--cache-root <目录>` | 下载缓存目录，默认 `./input/.holodori_assets` |
+| `--cache-root <目录>` | 下载和查询缓存目录，默认使用系统的 `holodori-l2d` 用户缓存目录 |
 | `--zip` | 额外生成 ZIP；多个模型打包进同一个 ZIP（交互列表中也可按 Z 切换） |
 | `--json` | 结束时以 JSON 输出详细结果，便于脚本处理（按 ID、`--batch`、`--pack-character`） |
 | `--force` | 覆盖内容不同的已有输出 |
@@ -148,7 +148,11 @@ holodori-l2d-rebuild "D:\extracted\live2d_mdl_04016-uniq-0079-00" -o "D:\exports
 
 ## 数据来源与隐私
 
-卡牌搜索从游戏官方接口获取主数据与模型列表。下载时使用 [holodori-asset-tools](https://github.com/HolodoriDB/holodori-asset-tools) 刷新资源索引并提取资源。刷新索引会先从 HolodoriDB 的 GitHub 仓库读取客户端版本和 Octo 配置，再向游戏官方接口获取索引。工具不需要游戏账号或登录信息。查询数据缓存在 `input/.holodori_assets/master/`，之后可离线搜索。
+卡牌搜索从游戏官方接口获取主数据与模型列表。下载时使用 [holodori-asset-tools](https://github.com/HolodoriDB/holodori-asset-tools) 刷新资源索引并提取资源。刷新索引会先从 HolodoriDB 的 GitHub 仓库读取客户端版本和 Octo 配置，再向游戏官方接口获取索引。工具不需要游戏账号或登录信息。
+
+下载和查询在不同工作目录之间共用缓存。Windows 默认使用 `%LOCALAPPDATA%\holodori-l2d\Cache`，macOS 使用 `~/Library/Caches/holodori-l2d`，Linux 使用 `$XDG_CACHE_HOME/holodori-l2d`（默认 `~/.cache/holodori-l2d`）。查询数据在缓存的 `master/` 子目录，之后可离线搜索。
+
+已有的项目缓存可通过 `holodori-l2d --cache-root ./input/.holodori_assets` 继续使用。单独运行 `holodori-l2d-search` 时，`--cache-root` 直接指向查询缓存，例如 `./input/.holodori_assets/master`。
 
 ## 开发
 

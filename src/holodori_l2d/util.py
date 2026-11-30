@@ -13,6 +13,8 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from platformdirs import user_cache_path
+
 
 def _width(text: str) -> int:
     return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
@@ -86,7 +88,7 @@ def format_size(size: int) -> str:
 
 
 def cache_dir(root: Path | None = None) -> Path:
-    return root or Path.cwd() / "input" / ".holodori_assets"
+    return root if root is not None else user_cache_path("holodori-l2d", appauthor=False)
 
 
 def output_dir(root: Path | None = None) -> Path:

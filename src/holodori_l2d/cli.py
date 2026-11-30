@@ -416,7 +416,7 @@ def _parser() -> argparse.ArgumentParser:
     add("--app-version", default=APP_VERSION, help="游戏客户端版本（默认 auto，过期时自动查询官方商店）")
     add("--batch", type=Path, help="批量清单：每行一个卡牌/模型 ID 和自定义保存文件夹名（允许空格）")
     add("-o", "--output-root", type=Path, help="输出根目录（默认当前目录/output）")
-    add("--cache-root", type=Path, help="下载缓存（默认当前目录/input/.holodori_assets）")
+    add("--cache-root", type=Path, help="下载和查询缓存（默认系统的 holodori-l2d 用户缓存目录）")
     add("--catalog", type=Path, help="指定游戏资源索引文件")
     add("--experimental-motions", action="store_true",
         help="实验性：额外导出候选动作（由游戏动画近似重建，可能与游戏内不一致）")

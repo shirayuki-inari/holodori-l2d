@@ -198,13 +198,14 @@ def main() -> None:
     parser.add_argument("--refresh", action="store_true", help="从官方接口刷新主数据和资源索引")
     parser.add_argument("--app-version", default=master.APP_VERSION,
                         help="游戏客户端版本（默认 auto，过期时自动查询官方商店）")
-    parser.add_argument("--cache-root", type=Path, default=cache_dir() / "master")
+    parser.add_argument("--cache-root", type=Path, help="查询缓存目录（默认用户缓存目录下的 master）")
     args = parser.parse_args()
     try:
         if not normalize(args.query):
             raise ValueError("搜索词不能为空")  # Fail before any network access.
+        cache_root = args.cache_root if args.cache_root is not None else cache_dir() / "master"
         with status.scope(""):
-            index = load_index(args.cache_root, language=args.lang, refresh=args.refresh, app_version=args.app_version)
+            index = load_index(cache_root, language=args.lang, refresh=args.refresh, app_version=args.app_version)
         results = search_cards(index, args.query, args.character)
     except ImportError:
         parser.exit(1, '缺少查询依赖，请运行：python -m pip install -e .\n')
