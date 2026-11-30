@@ -14,9 +14,13 @@ import re
 import struct
 import warnings
 import zlib
+from collections import deque
 from decimal import Decimal
-from itertools import pairwise
+from itertools import islice, pairwise
 from pathlib import Path
+
+import ijson
+from ijson.common import ObjectBuilder
 
 from .naming import validate_name
 from .util import filesystem_path, use_utf8_stdio, write_checked
@@ -319,6 +323,69 @@ def _write_motions(bundles, write_json) -> dict[str, list[dict]]:
     return motions
 
 
+def _value_events(opening, events):
+    """Consume the remaining events of an array or object."""
+    if opening not in ("start_map", "start_array"):
+        return
+    depth = 1
+    for event, value in events:
+        yield event, value
+        if event in ("start_map", "start_array"):
+            depth += 1
+        elif event in ("end_map", "end_array"):
+            depth -= 1
+            if depth == 0:
+                return
+
+
+def _moc_bytes(events) -> bytearray | None:
+    magic = list(islice(events, 4))
+    if magic != [("number", byte) for byte in b"MOC3"]:
+        return None
+    moc = bytearray(b"MOC3")
+    for event, value in events:
+        if event == "end_array":
+            return moc
+        if event != "number" or not isinstance(value, int) or not 0 <= value <= 255:
+            raise ValueError("MOC3 数据包含无效字节")
+        moc.append(value)
+    raise ValueError("MOC3 数据不完整")
+
+
+def _read_model_json(path: Path) -> tuple[str | None, bytearray | None, dict | None]:
+    """Read only the top-level model fields and avoid building a list of MOC3 bytes."""
+    name = moc = rig = None
+    try:
+        with path.open("rb") as source:
+            events = iter(ijson.basic_parse(source, use_float=True))
+            if next(events)[0] == "start_map":
+                for event, key in events:
+                    if event == "end_map":
+                        break
+                    first = next(events)
+                    value = _value_events(first[0], events)
+                    if key == "m_Name" and first[0] == "string":
+                        name = first[1]
+                    elif key == "_bytes" and first[0] == "start_array":
+                        if (payload := _moc_bytes(value)) is not None:
+                            if moc is not None:
+                                raise ValueError("模型包内发现多个 MOC3，无法自动选择")
+                            moc = payload
+                    elif key == "_rig":
+                        if first[0] != "start_map" or rig is not None:
+                            raise ValueError(f"模型物理配置无效或重复：{path.name}")
+                        builder = ObjectBuilder()
+                        builder.event(*first)
+                        for item in value:
+                            builder.event(*item)
+                        rig = builder.value
+                    deque(value, maxlen=0)
+            deque(events, maxlen=0)  # Also check the rest of the document for malformed JSON.
+    except (ijson.JSONError, StopIteration) as error:
+        raise ValueError(f"模型 JSON 格式无效：{path.name}") from error
+    return name, moc, rig
+
+
 def rebuild(
     model_dir: Path,
     output_dir: Path,
@@ -340,7 +407,7 @@ def rebuild(
     char_id = match.group(1)
     files: list[str] = []
 
-    def write(relative: str, data: bytes) -> None:
+    def write(relative: str, data: bytes | bytearray) -> None:
         write_checked(output_dir / relative, data, force=force)
         files.append(relative)
 
@@ -350,25 +417,21 @@ def rebuild(
     moc = None
     rig = None
     for path in model_dir.glob("*.json"):
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            continue
-        raw = data.get("_bytes")
-        if isinstance(raw, list) and raw[:4] == list(b"MOC3"):
+        name, model_bytes, physics = _read_model_json(path)
+        if model_bytes is not None:
             if moc is not None:
                 raise ValueError("模型包内发现多个 MOC3，无法自动选择")
-            moc = bytes(raw)
+            moc = model_bytes
             if model_name is None:
-                model_name = data["m_Name"]
-        if "_rig" in data:
-            if not isinstance(data["_rig"], dict):
-                raise ValueError(f"模型物理配置无效：{path.name}")
+                model_name = name
+        if physics is not None:
             if rig is not None:
                 raise ValueError("模型包内发现多个物理配置，无法自动选择")
-            rig = data["_rig"]
-        del data, raw
+            rig = physics
     if moc is None:
         raise ValueError("模型包内未找到 MOC3 数据")
+    if model_name is None:
+        raise ValueError("模型包中的 MOC3 缺少文件名")
     validate_name(model_name)
     moc_name = model_name + ".moc3"
     write(moc_name, moc)

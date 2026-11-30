@@ -203,6 +203,43 @@ def test_fetch_bundles_retries_transient_responses_and_checks_integrity(tmp_path
         assert not (tmp_path / name).exists()
 
 
+def test_large_bundle_streams_to_cache_and_does_not_retry_disk_errors(tmp_path, monkeypatch, asset_tools):
+    import httpx
+
+    payload = b"encrypted" + b"x" * (256 * 1024)
+    expected = b"ENCRYPTED" + payload[len(b"encrypted"):]
+    digest = hashlib.md5(expected, usedforsecurity=False).hexdigest()
+    entry = AssetEntry("bundle", url="https://cdn.test/bundle", size=len(payload), md5=digest)
+    downloads = []
+    decoded_chunk_sizes = []
+
+    def handler(request):
+        downloads.append(request)
+        return httpx.Response(200, content=payload)
+
+    def decrypt(data, name):
+        decoded_chunk_sizes.append(len(data))
+        return b"ENCRYPTED" + data[len(b"encrypted"):]
+
+    real_client = httpx.Client
+    monkeypatch.setattr(cli.httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(asset_tools.crypto, "decrypt", decrypt)
+    bundle = tmp_path / "bundle"
+    cli._fetch_bundles([(entry, bundle)])
+    assert bundle.read_bytes() == expected
+    assert decoded_chunk_sizes == [64 * 1024]
+
+    def fail_replace(source, target):
+        raise OSError("disk write failed")
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(RuntimeError, match="disk write failed"):
+        cli._fetch_bundles([(entry, bundle)])
+    assert len(downloads) == 2
+    assert bundle.read_bytes() == expected
+    assert list(tmp_path.iterdir()) == [bundle]
+
+
 def test_newer_catalog_invalidates_same_named_bundle(tmp_path, monkeypatch, asset_tools):
     from dataclasses import asdict
 

@@ -139,16 +139,23 @@ def _temporary(directory: Path, suffix: str = "") -> Path:
         return Path(file.name)
 
 
-def write_atomic(path: Path, data: bytes) -> None:
+@contextmanager
+def atomic_destination(path: Path) -> Iterator[Path]:
+    """Publish a temporary file after the caller finishes writing and validating it."""
     temporary = _temporary(path.parent)
     try:
-        temporary.write_bytes(data)
+        yield temporary
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
 
 
-def write_checked(path: Path, data: bytes, *, force: bool) -> Path:
+def write_atomic(path: Path, data: bytes | bytearray) -> None:
+    with atomic_destination(path) as temporary:
+        temporary.write_bytes(data)
+
+
+def write_checked(path: Path, data: bytes | bytearray, *, force: bool) -> Path:
     """Write ``data`` unless a different file already exists and ``force`` is off."""
     if path.exists():
         if path.read_bytes() == data:

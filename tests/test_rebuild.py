@@ -160,3 +160,27 @@ def test_duplicate_motion_names_get_distinct_files(monkeypatch):
     files = [item["File"] for item in groups["Idle"]]
     assert files == ["motions/live2d_mot_idle-01.motion3.json", "motions/live2d_mot_idle-01-2.motion3.json"]
     assert [written[file]["bundle"] for file in files] == ["first", "second"]
+
+
+def test_model_json_streams_only_top_level_fields(tmp_path):
+    from holodori_l2d.rebuild import _read_model_json
+
+    source = tmp_path / "model.json"
+    payload = b"MOC3" + bytes(range(256)) * 512
+    source.write_text(json.dumps({
+        "extra": {"_bytes": list(b"MOC3ignored"), "m_Name": "nested", "_rig": "nested"},
+        "_bytes": list(payload),
+        "m_Name": "synthetic",
+        "_rig": {"value": 0.25},
+    }), encoding="utf-8")
+    name, moc, rig = _read_model_json(source)
+    assert name == "synthetic"
+    assert isinstance(moc, bytearray) and moc == payload
+    assert rig == {"value": 0.25}
+
+    source.write_text('{"_bytes": [77, 79, 67, 51, 999]}', encoding="utf-8")
+    with pytest.raises(ValueError, match="MOC3 数据包含无效字节"):
+        _read_model_json(source)
+    source.write_text('{"_bytes": [77, 79, 67, 51]', encoding="utf-8")
+    with pytest.raises(ValueError, match="模型 JSON 格式无效"):
+        _read_model_json(source)

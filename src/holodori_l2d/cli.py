@@ -26,7 +26,7 @@ from .icon import card_thumbnail_name, save_icon, select_thumbnail
 from .master import APP_VERSION
 from .naming import card_model_id, model_id_from_input, validate_name
 from .rebuild import rebuild
-from .util import (cache_dir, display_path, filesystem_path, format_size, json_bytes, output_dir,
+from .util import (atomic_destination, cache_dir, display_path, filesystem_path, format_size, json_bytes, output_dir,
                    report_item, report_summary, status, summarize, use_utf8_stdio, without_windows_prefix,
                    write_atomic, write_zip)
 
@@ -67,37 +67,40 @@ def _fetch_bundles(jobs: list[tuple[Entry, Path]], *, workers: int = 8) -> None:
     def fetch(client: httpx.Client, entry: Entry, destination: Path) -> None:
         nonlocal received
         for attempt in range(3):
-            data = bytearray()
+            size = 0
+            expected_md5 = entry.md5.lower()
+            raw_md5 = hashlib.md5(usedforsecurity=False)
+            decoded_md5 = hashlib.md5(usedforsecurity=False)
             try:
-                with client.stream("GET", entry.url) as response:
-                    response.raise_for_status()
-                    for chunk in response.iter_bytes():
-                        data.extend(chunk)
-                        with lock:
-                            received += len(chunk)
-                        if entry.size > 0 and len(data) > entry.size:
-                            raise BundleIntegrityError(f"资源大小超过预期的 {entry.size} 字节")
-                if entry.size > 0 and len(data) != entry.size:
-                    raise BundleIntegrityError(f"资源大小不符（应为 {entry.size}，实际 {len(data)}）")
-                if not data:
-                    raise BundleIntegrityError("资源响应为空")
-                # The upstream library does not specify whether the catalog hash is
-                # for the downloaded bundle or its decrypted counterpart.
-                expected_md5 = entry.md5.lower()
-                matches_raw = expected_md5 and hashlib.md5(data, usedforsecurity=False).hexdigest() == expected_md5
-                decoded = crypto.decrypt(bytes(data), entry.name)
-                if (expected_md5 and not matches_raw
-                        and hashlib.md5(decoded, usedforsecurity=False).hexdigest() != expected_md5):
-                    raise BundleIntegrityError("资源 MD5 校验失败")
+                with atomic_destination(destination) as temporary:
+                    with temporary.open("wb") as output, client.stream("GET", entry.url) as response:
+                        response.raise_for_status()
+                        for number, chunk in enumerate(response.iter_bytes(chunk_size=64 * 1024)):
+                            size += len(chunk)
+                            with lock:
+                                received += len(chunk)
+                            if entry.size > 0 and size > entry.size:
+                                raise BundleIntegrityError(f"资源大小超过预期的 {entry.size} 字节")
+                            # Upstream decryption changes only the header, which fits in the first chunk.
+                            decoded = crypto.decrypt(chunk, entry.name) if number == 0 else chunk
+                            if expected_md5:
+                                raw_md5.update(chunk)
+                                decoded_md5.update(decoded)
+                            output.write(decoded)
+                    if entry.size > 0 and size != entry.size:
+                        raise BundleIntegrityError(f"资源大小不符（应为 {entry.size}，实际 {size}）")
+                    if not size:
+                        raise BundleIntegrityError("资源响应为空")
+                    if expected_md5 and expected_md5 not in (raw_md5.hexdigest(), decoded_md5.hexdigest()):
+                        raise BundleIntegrityError("资源 MD5 校验失败")
             except (httpx.TransportError, httpx.HTTPStatusError, BundleIntegrityError) as failure:
                 with lock:
-                    received -= len(data)
+                    received -= size
                 retryable = not isinstance(failure, httpx.HTTPStatusError) or failure.response.status_code >= 500
                 if not retryable or attempt == 2:
                     raise RuntimeError(str(failure)) from failure
                 time.sleep(0.2 * 2**attempt)
                 continue
-            write_atomic(destination, decoded)
             return
 
     def show(done: int) -> None:
