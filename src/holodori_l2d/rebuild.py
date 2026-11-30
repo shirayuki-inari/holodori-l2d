@@ -147,10 +147,11 @@ def _streamed_frames(words: list[int]) -> list[tuple[float, dict[int, tuple[floa
 def _motion_json(bundle_path: Path) -> tuple[str, dict]:
     """Convert a Unity Cubism AnimationClip's parameter curves to motion3.json."""
     from holodori_asset_tools import crypto
-    from holodori_asset_tools.entrypoint.extract import UNITY_VERSION
 
     payload = crypto.decrypt(bundle_path.read_bytes(), bundle_path.name)
     with unity_loading() as UnityPy:
+        from holodori_asset_tools.entrypoint.extract import UNITY_VERSION
+
         UnityPy.config.FALLBACK_UNITY_VERSION = UNITY_VERSION
         warnings.simplefilter("ignore")
         env = UnityPy.load(payload)

@@ -1,3 +1,4 @@
+import builtins
 import hashlib
 import json
 import sys
@@ -11,6 +12,7 @@ from holodori_l2d import assets, catalog, cli, export
 from holodori_l2d.catalog import Catalog as AssetCatalog
 from holodori_l2d.catalog import Entry as AssetEntry
 from holodori_l2d.naming import export_owner
+from holodori_l2d.rebuild import _motion_json
 from holodori_l2d.util import filesystem_path
 
 
@@ -21,6 +23,47 @@ def asset_tools(monkeypatch):
     monkeypatch.setitem(sys.modules, "holodori_asset_tools", package)
     monkeypatch.setattr(export.importlib.util, "find_spec", lambda name: object())
     return package
+
+
+@pytest.mark.parametrize("motion", [False, True], ids=["extract", "motion"])
+def test_unitypy_loads_before_upstream_extractor(tmp_path, monkeypatch, asset_tools, motion):
+    config = types.SimpleNamespace(FALLBACK_UNITY_VERSION="previous")
+    monkeypatch.setitem(sys.modules, "UnityPy", types.SimpleNamespace(
+        config=config, load=lambda _data: types.SimpleNamespace(objects=[]),
+    ))
+    called = []
+
+    class AssetBundle:
+        def __init__(self, source, name):
+            assert source.name == name
+
+        def extract(self, destination):
+            called.append(destination)
+            config.FALLBACK_UNITY_VERSION = "upstream fallback"
+
+    extractor = "holodori_asset_tools.entrypoint.extract"
+    monkeypatch.setitem(sys.modules, extractor, types.SimpleNamespace(
+        AssetBundle=AssetBundle, UNITY_VERSION="upstream fallback",
+    ))
+    observed = []
+    original_import = builtins.__import__
+
+    def track_import(name, *args, **kwargs):
+        if name in ("UnityPy", extractor):
+            observed.append(name)
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", track_import)
+    source = tmp_path / "bundle"
+    source.write_bytes(b"synthetic")
+    if motion:
+        with pytest.raises(ValueError, match="缺少 AnimationClip"):
+            _motion_json(source)
+    else:
+        assets.extract_bundle(source, tmp_path)
+        assert called == [tmp_path]
+    assert observed == ["UnityPy", extractor]
+    assert config.FALLBACK_UNITY_VERSION == "previous"
 
 
 @pytest.mark.parametrize("long_paths", [False, True], ids=["regular-paths", "long-paths"])
@@ -181,6 +224,41 @@ def test_fetch_bundles_retries_transient_responses_and_checks_integrity(tmp_path
             assets._fetch_bundles([jobs[name]])
         assert not responses[name]
         assert not (tmp_path / name).exists()
+
+
+def test_cdn_disconnect_retries_only_interrupted_download(tmp_path, monkeypatch, asset_tools):
+    import httpx
+
+    chunk = b"A" * (64 * 1024)
+    payload = chunk + b"DONE"
+    requests = []
+
+    class InterruptedStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield chunk
+            raise httpx.RemoteProtocolError("Server disconnected")
+
+    def handler(request):
+        name = request.url.path.lstrip("/")
+        requests.append(name)
+        if name == "interrupted" and requests.count(name) == 1:
+            return httpx.Response(200, stream=InterruptedStream())
+        return httpx.Response(200, content=payload)
+
+    real_client = httpx.Client
+
+    def client(**options):
+        assert options["http2"] is False
+        return real_client(**options, transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(assets.httpx, "Client", client)
+    monkeypatch.setattr(assets.time, "sleep", lambda _delay: None)
+    names = ("interrupted", "other")
+    jobs = [(AssetEntry(name, url=f"https://cdn.test/{name}", size=len(payload)), tmp_path / name)
+            for name in names]
+    assets._fetch_bundles(jobs, workers=2)
+    assert sorted(requests) == ["interrupted", "interrupted", "other"]
+    assert {file.name: file.read_bytes() for file in tmp_path.iterdir()} == dict.fromkeys(names, payload)
 
 
 def test_large_bundle_streams_to_cache_and_does_not_retry_disk_errors(tmp_path, monkeypatch, asset_tools):

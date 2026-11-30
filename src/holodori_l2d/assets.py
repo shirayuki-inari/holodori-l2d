@@ -80,7 +80,9 @@ def _fetch_bundles(jobs: list[tuple[Entry, Path]], *, workers: int = 8) -> None:
         size = format_size(received) + (f"/{format_size(total)}" if total else "")
         status.update(f"下载资源 {done}/{len(jobs)} · {size}")
 
-    with httpx.Client(http2=True, timeout=120, follow_redirects=True) as client:
+    # Keep parallel downloads on independent HTTP/1.1 connections. A CDN
+    # disconnect on an HTTP/2 connection can interrupt every multiplexed download.
+    with httpx.Client(http2=False, timeout=120, follow_redirects=True) as client:
         pool = ThreadPoolExecutor(max_workers=workers)
         futures = [pool.submit(fetch, client, entry, path) for entry, path in jobs]
         pending = set(futures)
@@ -101,9 +103,15 @@ def _fetch_bundles(jobs: list[tuple[Entry, Path]], *, workers: int = 8) -> None:
 @contextmanager
 def unity_loading():
     """Scope UnityPy's process-wide fallback and warning filters to one load."""
-    import UnityPy
-
+    if platform.system() == "Android":
+        # UnityPy imports the FMOD audio toolkit while loading its texture converter.
+        # FMOD has no Android build, but these Live2D bundles contain no audio.
+        sys.modules.setdefault("fmod_toolkit", types.ModuleType("fmod_toolkit"))
     with _unity_lock, warnings.catch_warnings():
+        # Load UnityPy before the upstream extractor imports cricodecs. The
+        # reverse order can crash UnityPyBoost while parsing a TypeTree on Linux.
+        import UnityPy
+
         previous_version = UnityPy.config.FALLBACK_UNITY_VERSION
         try:
             yield UnityPy
@@ -112,14 +120,10 @@ def unity_loading():
 
 
 def extract_bundle(source: Path, destination: Path) -> None:
-    from holodori_asset_tools.entrypoint.extract import AssetBundle
-
-    if platform.system() == "Android":
-        # UnityPy imports the FMOD audio toolkit while loading its texture converter.
-        # FMOD has no Android build, but these Live2D bundles contain no audio.
-        sys.modules.setdefault("fmod_toolkit", types.ModuleType("fmod_toolkit"))
     try:
         with unity_loading():
+            from holodori_asset_tools.entrypoint.extract import AssetBundle
+
             AssetBundle(source, source.name).extract(destination)
     except ModuleNotFoundError:
         raise
