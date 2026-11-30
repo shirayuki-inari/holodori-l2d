@@ -63,14 +63,35 @@ jobs:
           cat > notes.md <<EOF
           ## 安装 / Install
 
-          需要 Python 3.10+，无需 Git。/ Requires Python 3.10+; Git is not needed.
+          需要 Python 3.10+ 和网络连接，无需 Git。升级时重新运行对应的安装命令。
+          Requires Python 3.10+ and internet access. Run the install command again to upgrade.
 
-          \`\`\`
-          python -m pip install "holodori-l2d[assets] @ $url"
+          ### Windows
+
+          安装 [Python 3.13](https://www.python.org/downloads/windows/)，在想保存模型的文件夹中打开 PowerShell，依次运行下面两行。
+          Install [Python 3.13](https://www.python.org/downloads/windows/), then open PowerShell in the folder where you want to save your models and run both lines.
+
+          \`\`\`powershell
+          py -3.13 -m pip install --upgrade "holodori-l2d[assets] @ $url"
+          py -3.13 -m holodori_l2d
           \`\`\`
 
-          然后运行 \`holodori-l2d\`；Windows 也可以下载下方的 \`run_live2d.bat\`，放到想保存模型的文件夹中双击运行。
-          Then run \`holodori-l2d\`. On Windows you can also download \`run_live2d.bat\` below, put it in the folder where models should be saved, and double-click it.
+          安装后也可以下载下方的 \`run_live2d.bat\`，放在同一文件夹中双击运行。
+          After installing, you can also download \`run_live2d.bat\` below, put it in the same folder, and double-click it.
+
+          ### macOS / Linux
+
+          在想保存模型的文件夹中打开终端，依次运行下面三行。
+          Open a terminal in the folder where you want to save your models and run all three lines.
+
+          \`\`\`sh
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --upgrade "holodori-l2d[assets] @ $url"
+          .venv/bin/python -m holodori_l2d
+          \`\`\`
+
+          启动后输入卡牌名或角色名，选中模型后按 Enter。文件保存在 \`output/\` 文件夹。
+          Search for a card or character, select a model, and press Enter. Files are saved in \`output/\`.
           EOF
           gh release create "$GITHUB_REF_NAME" dist/* run_live2d.bat --repo "$GITHUB_REPOSITORY" \
             --title "holodori-l2d $VERSION" --notes-file notes.md --generate-notes

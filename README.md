@@ -8,25 +8,34 @@
 
 ## 安装
 
-需要 Python 3.10+ 和网络连接，**不需要 Git**。打开 [Releases 页面](https://github.com/shirayuki-inari/holodori-l2d/releases/latest)，复制其中的安装命令运行即可。以 1.0.0 为例：
+需要 Python 3.10+ 和网络连接，无需 Git。以下命令以 `1.0.1` 为例。升级时，运行[最新 Release](https://github.com/shirayuki-inari/holodori-l2d/releases/latest) 的安装命令。
+
+### Windows
+
+安装 [Python 3.13](https://www.python.org/downloads/windows/)，在想保存模型的文件夹中打开 PowerShell，依次运行：
 
 ```powershell
-python -m pip install "holodori-l2d[assets] @ https://github.com/shirayuki-inari/holodori-l2d/releases/download/v1.0.0/holodori_l2d-1.0.0-py3-none-any.whl"
+py -3.13 -m pip install --upgrade "holodori-l2d[assets] @ https://github.com/shirayuki-inari/holodori-l2d/releases/download/v1.0.1/holodori_l2d-1.0.1-py3-none-any.whl"
+py -3.13 -m holodori_l2d
 ```
 
-Windows 用户可以同时从 Releases 页面下载 `run_live2d.bat`，放到想保存模型的文件夹里。更新时运行新版本 Release 中的安装命令即可。
+安装后也可以下载 Release 附带的 `run_live2d.bat`，放到想保存模型的文件夹中双击运行。
+
+### macOS / Linux
+
+在想保存模型的文件夹中打开终端，依次运行：
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install --upgrade "holodori-l2d[assets] @ https://github.com/shirayuki-inari/holodori-l2d/releases/download/v1.0.1/holodori_l2d-1.0.1-py3-none-any.whl"
+.venv/bin/python -m holodori_l2d
+```
 
 开发者也可以从源码安装：`git clone` 本仓库后，在项目目录运行 `python -m pip install -e ".[assets]"`。
 
 ## 快速开始
 
-Windows 双击 `run_live2d.bat`，或在终端运行：
-
-```powershell
-holodori-l2d
-```
-
-输入卡牌名、角色名、英文角色名或角色编号（支持部分匹配，留空浏览全部），然后在列表中选择：
+启动后，输入卡牌名、角色名、英文角色名或角色编号（支持部分匹配，留空浏览全部），然后在列表中选择：
 
 | 按键 | 作用 |
 | --- | --- |

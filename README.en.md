@@ -8,25 +8,34 @@ An unofficial Live2D model exporter for `hololive Dreams`. Search for a card or 
 
 ## Installation
 
-Requires Python 3.10+ and an internet connection; **Git is not needed**. Open the [Releases page](https://github.com/shirayuki-inari/holodori-l2d/releases/latest) and run the install command shown there. For 1.0.0:
+You need Python 3.10+ and an internet connection. These commands install `1.0.1`. To upgrade, use the install command from the [latest release](https://github.com/shirayuki-inari/holodori-l2d/releases/latest).
+
+### Windows
+
+Install [Python 3.13](https://www.python.org/downloads/windows/). Open PowerShell in the folder where you want to save your models and run both commands.
 
 ```powershell
-python -m pip install "holodori-l2d[assets] @ https://github.com/shirayuki-inari/holodori-l2d/releases/download/v1.0.0/holodori_l2d-1.0.0-py3-none-any.whl"
+py -3.13 -m pip install --upgrade "holodori-l2d[assets] @ https://github.com/shirayuki-inari/holodori-l2d/releases/download/v1.0.1/holodori_l2d-1.0.1-py3-none-any.whl"
+py -3.13 -m holodori_l2d
 ```
 
-On Windows, also download `run_live2d.bat` from the Releases page and put it in the folder where models should be saved. To update, run the install command from the newer release.
+After installing, you can also download `run_live2d.bat` from the release, put it in the folder where you want to save your models, and double-click it.
+
+### macOS / Linux
+
+Open a terminal in the folder where you want to save your models and run these commands.
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install --upgrade "holodori-l2d[assets] @ https://github.com/shirayuki-inari/holodori-l2d/releases/download/v1.0.1/holodori_l2d-1.0.1-py3-none-any.whl"
+.venv/bin/python -m holodori_l2d
+```
 
 Developers can install from source instead: clone this repository and run `python -m pip install -e ".[assets]"` in it.
 
 ## Quick start
 
-On Windows, double-click `run_live2d.bat`, or run in a terminal:
-
-```powershell
-holodori-l2d
-```
-
-Enter a card name, character name, English character name or character number (partial matches work; leave empty to browse everything), then choose from the list:
+After launching, enter a card name, character name, English character name or character number (partial matches work, and a blank search shows everything). Choose from the list.
 
 | Key | Action |
 | --- | --- |
