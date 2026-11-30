@@ -22,6 +22,7 @@ from pathlib import Path
 import ijson
 from ijson.common import ObjectBuilder
 
+from .assets import unity_loading
 from .naming import validate_name
 from .util import filesystem_path, use_utf8_stdio, write_checked
 
@@ -145,29 +146,24 @@ def _streamed_frames(words: list[int]) -> list[tuple[float, dict[int, tuple[floa
 
 def _motion_json(bundle_path: Path) -> tuple[str, dict]:
     """Convert a Unity Cubism AnimationClip's parameter curves to motion3.json."""
-    import UnityPy
     from holodori_asset_tools import crypto
     from holodori_asset_tools.entrypoint.extract import UNITY_VERSION
 
     payload = crypto.decrypt(bundle_path.read_bytes(), bundle_path.name)
-    previous_version = UnityPy.config.FALLBACK_UNITY_VERSION
-    try:
+    with unity_loading() as UnityPy:
         UnityPy.config.FALLBACK_UNITY_VERSION = UNITY_VERSION
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            env = UnityPy.load(payload)
-    finally:
-        UnityPy.config.FALLBACK_UNITY_VERSION = previous_version
-    clip = next((obj.read_typetree() for obj in env.objects if obj.type.name == "AnimationClip"), None)
-    define = next(
-        (
-            data
-            for obj in env.objects
-            if obj.type.name == "MonoBehaviour"
-            if (data := obj.read_typetree()).get("baseAnimation", {}).get("bindings")
-        ),
-        None,
-    )
+        warnings.simplefilter("ignore")
+        env = UnityPy.load(payload)
+        clip = next((obj.read_typetree() for obj in env.objects if obj.type.name == "AnimationClip"), None)
+        define = next(
+            (
+                data
+                for obj in env.objects
+                if obj.type.name == "MonoBehaviour"
+                if (data := obj.read_typetree()).get("baseAnimation", {}).get("bindings")
+            ),
+            None,
+        )
     if clip is None or define is None:
         raise ValueError(f"动作包缺少 AnimationClip 或参数映射：{bundle_path}")
     path_to_name = {
@@ -288,6 +284,8 @@ def _write_expressions(model_dir: Path, char_id: str, write_json) -> tuple[list[
         if not source.is_file():
             continue
         data = json.loads(source.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"表情 JSON 格式无效：{source.name}")
         if data.get("Type") != "Live2D Expression":
             continue
         label = folder.name.removeprefix("live2d_exp_").removesuffix(f"_{char_id}_000")
@@ -357,7 +355,7 @@ def _read_model_json(path: Path) -> tuple[str | None, bytearray | None, dict | N
     name = moc = rig = None
     try:
         with path.open("rb") as source:
-            events = iter(ijson.basic_parse(source, use_float=True))
+            events = iter(ijson.basic_parse(source))
             if next(events)[0] == "start_map":
                 for event, key in events:
                     if event == "end_map":
@@ -376,8 +374,8 @@ def _read_model_json(path: Path) -> tuple[str | None, bytearray | None, dict | N
                             raise ValueError(f"模型物理配置无效或重复：{path.name}")
                         builder = ObjectBuilder()
                         builder.event(*first)
-                        for item in value:
-                            builder.event(*item)
+                        for item_event, item in value:
+                            builder.event(item_event, float(item) if isinstance(item, Decimal) else item)
                         rig = builder.value
                     deque(value, maxlen=0)
             deque(events, maxlen=0)  # Also check the rest of the document for malformed JSON.

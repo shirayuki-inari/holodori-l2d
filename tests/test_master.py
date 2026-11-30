@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.padding import PKCS7
 
 from holodori_l2d import master
+from holodori_l2d.util import filesystem_path
 
 
 def varint(value):
@@ -239,14 +240,15 @@ def test_reads_protobuf_rows_from_sqlite_and_checks_ids(tmp_path, monkeypatch):
     pack = {"type": "LangCard_Chs", "file_name": "test", "file_size": 4,
             "crypto_key": "00" * 32, "download_url": "https://example.invalid/pack"}
     transport = httpx.MockTransport(lambda request: httpx.Response(200, content=b"pack"))
+    cache = filesystem_path(tmp_path / ("a" * 120) / ("b" * 120))
     with httpx.Client(transport=transport) as client:
-        rows = master.read_table(client, pack, {1: "id", 1000: "text"}, tmp_path / "cache")
+        rows = master.read_table(client, pack, {1: "id", 1000: "text"}, cache)
         assert rows == [{"id": "name-1", "text": "测试卡牌"}]
         with sqlite3.connect(path) as db:
             db.execute("UPDATE Lang SET id='wrong-id'")
         blob = path.read_bytes()
         with pytest.raises(ValueError, match="ID 不符"):
-            master.read_table(client, pack, {1: "id", 1000: "text"}, tmp_path / "cache")
+            master.read_table(client, pack, {1: "id", 1000: "text"}, cache)
 
 
 def test_auto_reuses_last_working_store_version(tmp_path, monkeypatch):

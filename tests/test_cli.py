@@ -3,43 +3,23 @@ import json
 import sys
 import types
 import zipfile
-from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
 
-from holodori_l2d import cli, export
+from holodori_l2d import assets, catalog, cli, export
+from holodori_l2d.catalog import Catalog as AssetCatalog
+from holodori_l2d.catalog import Entry as AssetEntry
 from holodori_l2d.naming import export_owner
 from holodori_l2d.util import filesystem_path
-
-
-@dataclass
-class AssetEntry:
-    name: str
-    objectName: str = ""
-    url: str = ""
-    size: int = 0
-    md5: str = ""
-
-
-@dataclass
-class AssetCatalog:
-    revisionId: int = 0
-    assetBundles: list[AssetEntry] = field(default_factory=list)
-
-    @classmethod
-    def load(cls, path):
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return cls(data.get("revisionId", 0), [AssetEntry(**entry) for entry in data["assetBundles"]])
 
 
 @pytest.fixture
 def asset_tools(monkeypatch):
     package = types.ModuleType("holodori_asset_tools")
-    package.catalog = types.SimpleNamespace(Catalog=AssetCatalog)
     package.crypto = types.SimpleNamespace(decrypt=lambda data, name: data.upper())
     monkeypatch.setitem(sys.modules, "holodori_asset_tools", package)
-    monkeypatch.setattr(cli.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(export.importlib.util, "find_spec", lambda name: object())
     return package
 
 
@@ -83,15 +63,15 @@ def test_prepare_offline_with_synthetic_assets(tmp_path, monkeypatch, asset_tool
                 "Parameters": [{"Id": "ParamAngleX", "Value": 0.5, "Blend": 1}],
             }), encoding="utf-8")
 
-    monkeypatch.setattr(cli, "_fetch_bundles", fake_fetch)
-    monkeypatch.setattr(cli, "_extract_bundle", fake_extract)
+    monkeypatch.setattr(assets, "_fetch_bundles", fake_fetch)
+    monkeypatch.setattr(assets, "extract_bundle", fake_extract)
     options = dict(output_name=folder_name, model_name=title, output_root=output, cache_root=cache)
 
     def fail_icon(*args, **kwargs):
         raise OSError("cannot convert icon")
 
     with monkeypatch.context() as patch:
-        patch.setattr(cli, "save_icon", fail_icon)
+        patch.setattr(export, "save_icon", fail_icon)
         with pytest.raises(OSError, match="cannot convert icon"):
             cli.prepare(card_id, **options)
         assert not list(filesystem_path(output).iterdir())
@@ -124,7 +104,7 @@ def test_prepare_offline_with_synthetic_assets(tmp_path, monkeypatch, asset_tool
     customized.write_text("custom settings", encoding="utf-8")
     before = {path: path.read_bytes() for path in out.rglob("*") if path.is_file()}
     with monkeypatch.context() as patch:
-        patch.setattr(cli, "save_icon", fail_icon)
+        patch.setattr(export, "save_icon", fail_icon)
         with pytest.raises(OSError, match="cannot convert icon"):
             cli.prepare(card_id, **options, force=True)
     assert {path: path.read_bytes() for path in out.rglob("*") if path.is_file()} == before
@@ -150,7 +130,7 @@ def test_remove_stale_only_deletes_previously_generated_files(tmp_path):
     record = folder / ".holodori-model.json"
     data = json.loads(record.read_text(encoding="utf-8"))
     record.write_text(json.dumps({**data, "export_id": "card-x",
-                                  "files": [*data["files"], 7, "model.vtube.json"]}), encoding="utf-8")
+                                  "files": [*data["files"], 7, "\0invalid", "model.vtube.json"]}), encoding="utf-8")
     _, removed = export.publish_export(staged, folder, [model.name, "model.moc3"], model,
                                        {"export_id": "card-x", "files": [model.name, "model.moc3"]},
                                        force=False)
@@ -183,22 +163,22 @@ def test_fetch_bundles_retries_transient_responses_and_checks_integrity(tmp_path
         return httpx.Response(code, content=content)
 
     real_client = httpx.Client
-    monkeypatch.setattr(cli.httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler)))
-    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
+    monkeypatch.setattr(assets.httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(assets.time, "sleep", lambda _: None)
     jobs = {}
     for name in responses:
         expected = data.upper() if name == "decrypted" else data
         md5 = hashlib.md5(expected, usedforsecurity=False).hexdigest()
         jobs[name] = (AssetEntry(name, url=f"https://cdn.test/{name}", size=len(data), md5=md5), tmp_path / name)
 
-    cli._fetch_bundles([jobs[name] for name in ("transient", "short", "changed", "decrypted")], workers=2)
+    assets._fetch_bundles([jobs[name] for name in ("transient", "short", "changed", "decrypted")], workers=2)
     for name in ("transient", "short", "changed", "decrypted"):
         assert not responses[name]
         assert (tmp_path / name).read_bytes() == b"DATA"
 
     for name, reason in (("bad", "MD5"), ("absent", "404")):
         with pytest.raises(RuntimeError, match=reason):
-            cli._fetch_bundles([jobs[name]])
+            assets._fetch_bundles([jobs[name]])
         assert not responses[name]
         assert not (tmp_path / name).exists()
 
@@ -222,10 +202,10 @@ def test_large_bundle_streams_to_cache_and_does_not_retry_disk_errors(tmp_path, 
         return b"ENCRYPTED" + data[len(b"encrypted"):]
 
     real_client = httpx.Client
-    monkeypatch.setattr(cli.httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(assets.httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler)))
     monkeypatch.setattr(asset_tools.crypto, "decrypt", decrypt)
     bundle = tmp_path / "bundle"
-    cli._fetch_bundles([(entry, bundle)])
+    assets._fetch_bundles([(entry, bundle)])
     assert bundle.read_bytes() == expected
     assert decoded_chunk_sizes == [64 * 1024]
 
@@ -234,13 +214,13 @@ def test_large_bundle_streams_to_cache_and_does_not_retry_disk_errors(tmp_path, 
 
     monkeypatch.setattr(Path, "replace", fail_replace)
     with pytest.raises(RuntimeError, match="disk write failed"):
-        cli._fetch_bundles([(entry, bundle)])
+        assets._fetch_bundles([(entry, bundle)])
     assert len(downloads) == 2
     assert bundle.read_bytes() == expected
     assert list(tmp_path.iterdir()) == [bundle]
 
 
-def test_newer_catalog_invalidates_same_named_bundle(tmp_path, monkeypatch, asset_tools):
+def test_newer_catalog_invalidates_same_named_bundle(tmp_path, monkeypatch):
     from dataclasses import asdict
 
     filename = tmp_path / "octo_list.json"
@@ -249,7 +229,7 @@ def test_newer_catalog_invalidates_same_named_bundle(tmp_path, monkeypatch, asse
     updated = AssetCatalog(5, [AssetEntry("model", md5="new")])
     refreshes = []
     downloads = []
-    monkeypatch.setattr(asset_tools.catalog, "fetch", lambda: refreshes.append(5) or updated, raising=False)
+    monkeypatch.setattr(catalog, "_fetch", lambda: refreshes.append(5) or updated)
 
     def fetch(jobs):
         for entry, path in jobs:
@@ -257,13 +237,13 @@ def test_newer_catalog_invalidates_same_named_bundle(tmp_path, monkeypatch, asse
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(entry.md5, encoding="utf-8")
 
-    monkeypatch.setattr(cli, "_fetch_bundles", fetch)
-    old = cli._load_catalog(filename, ["model"], refreshable=True, min_revision=4)
-    old_path = cli._download(tmp_path, old, ["model"])["model"]
-    assert cli._load_catalog(filename, ["model"], refreshable=False, min_revision=5) == initial
-    new = cli._load_catalog(filename, ["model"], refreshable=True, min_revision=5)
-    new_path = cli._download(tmp_path, new, ["model"])["model"]
-    assert cli._download(tmp_path, new, ["model"])["model"] == new_path
+    monkeypatch.setattr(assets, "_fetch_bundles", fetch)
+    old = catalog.load_catalog(filename, ["model"], refreshable=True, min_revision=4)
+    old_path = assets.download(tmp_path, old, ["model"])["model"]
+    assert catalog.load_catalog(filename, ["model"], refreshable=False, min_revision=5) == initial
+    new = catalog.load_catalog(filename, ["model"], refreshable=True, min_revision=5)
+    new_path = assets.download(tmp_path, new, ["model"])["model"]
+    assert assets.download(tmp_path, new, ["model"])["model"] == new_path
     assert AssetCatalog.load(filename) == updated
     assert refreshes == [5] and downloads == ["old", "new"]
     assert old_path.read_text(encoding="utf-8") == "old"
@@ -271,7 +251,7 @@ def test_newer_catalog_invalidates_same_named_bundle(tmp_path, monkeypatch, asse
 
 
 def test_prepare_rejects_directory_owned_by_another_export(tmp_path, monkeypatch):
-    monkeypatch.setattr(cli.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(export.importlib.util, "find_spec", lambda name: object())
     destination = tmp_path / "shared"
     destination.mkdir()
     record = destination / ".holodori-model.json"
@@ -282,7 +262,7 @@ def test_prepare_rejects_directory_owned_by_another_export(tmp_path, monkeypatch
     def unexpected_catalog(*args, **kwargs):
         pytest.fail("An ownership conflict must be reported before looking up assets")
 
-    monkeypatch.setattr(cli, "_load_catalog", unexpected_catalog)
+    monkeypatch.setattr(catalog, "load_catalog", unexpected_catalog)
     with pytest.raises(ValueError, match="输出目录属于其他导出"):
         cli.prepare("00009-nrml-0009-00", output_name="shared", output_root=tmp_path)
 

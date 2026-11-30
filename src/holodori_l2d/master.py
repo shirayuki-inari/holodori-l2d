@@ -1,4 +1,4 @@
-"""Read official master packs and the Octo model index, without a data mirror.
+"""Read official master packs without a data mirror.
 
 The wire format is gRPC + Qua.Network AES-CBC, followed by protobuf. Master
 packs use SQLCipher 4 pages with raw AES keys, containing protobuf rows.
@@ -325,11 +325,15 @@ def read_table(client, pack: dict, schema: dict[int, str], cache_root: Path) -> 
     table = "Lang" if pack["type"].startswith("Lang") else pack["type"]
     if table not in {"Lang", "Card", "Character", "Costume"}:
         raise ValueError(f"不支持的主数据表：{table}")
-    # A temporary file also supports Python 3.10 (no sqlite3.deserialize).
-    with tempfile.TemporaryDirectory(prefix="master-", dir=cache_root) as temporary:
+    # Python 3.10 needs a file. Use the system temp directory so SQLite does not
+    # have to interpret the extended-length Windows path of the download cache.
+    with tempfile.TemporaryDirectory(prefix="master-") as temporary:
         database = Path(temporary) / "master.db"
         database.write_bytes(plain)
-        connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+        uri = database.resolve().as_uri()
+        if uri.startswith("file://") and not uri.startswith("file:///"):
+            uri = "file:////" + uri.removeprefix("file://")  # UNC shares use an empty SQLite URI authority.
+        connection = sqlite3.connect(uri + "?mode=ro", uri=True)
         try:
             rows = []
             for row_id, blob in connection.execute(f'SELECT id, data FROM "{table}"'):
@@ -340,26 +344,3 @@ def read_table(client, pack: dict, schema: dict[int, str], cache_root: Path) -> 
             return rows
         finally:
             connection.close()
-
-
-def fetch_models(client) -> tuple[int, set[str]]:
-    response = client.get(
-        f"https://{HOST}/asset/v2/pub/a/5/v/200001/list/0",
-        headers={"X-OCTO-KEY": OCTO_KEY, "X-APP-OCTO-KEY": OCTO_CLIENT_KEY},
-    )
-    response.raise_for_status()
-    body = response.content
-    if len(body) < 32:
-        raise ValueError("Octo 索引响应过短")
-    plain = _cbc(body[16:], hashlib.sha256(OCTO_KEY.encode()).digest(), body[:16], padded=True)
-    revision, models = 0, set()
-    for number, wire, value in fields(plain):
-        if number == 1 and wire == 0:
-            revision = value
-        elif number == 2 and wire == 2:
-            name = _strings(value, {2: "name"}).get("name", "")
-            if name.startswith("live2d_mdl_"):
-                models.add(name)
-    if not revision or not models:
-        raise ValueError("Octo 索引缺少版本或 Live2D 模型")
-    return revision, models

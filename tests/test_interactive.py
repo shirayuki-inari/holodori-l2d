@@ -1,7 +1,10 @@
 import zipfile
 from pathlib import Path
 
-from holodori_l2d import cli, interactive, naming
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
+
+from holodori_l2d import export, interactive, naming
 
 
 def card(number, name="同名卡牌"):
@@ -35,9 +38,19 @@ def test_selected_downloads_share_one_zip(tmp_path, monkeypatch):
         (folder / "m.model3.json").write_text("{}")
         return {"output_dir": str(folder)}
 
-    monkeypatch.setattr(cli, "prepare", prepare)
-    monkeypatch.setattr(cli, "prefetch", lambda models, **options: None)
+    monkeypatch.setattr(export, "prepare", prepare)
+    monkeypatch.setattr(export, "prefetch", lambda models, **options: None)
     result = interactive.download_cards(rows, {"cards": rows}, output_root=tmp_path, make_zip=True)
     assert list(tmp_path.glob("*.zip")) == [Path(result["zip"])]
     with zipfile.ZipFile(result["zip"]) as archive:
         assert sorted(archive.namelist()) == ["第一张卡/m.model3.json", "第二张卡/m.model3.json"]
+
+
+def test_keyboard_selection_skips_unavailable_cards_and_toggles_zip():
+    rows = [card(1), {**card(2), "model_exists": False}, card(3)]
+    settings = {"zip": False}
+    with create_pipe_input() as input:
+        input.send_text(" \x1b[B \x1b[B z\r")
+        selected = interactive.select_cards(rows, settings=settings, input=input, output=DummyOutput())
+    assert selected == [rows[0], rows[2]]
+    assert settings["zip"]

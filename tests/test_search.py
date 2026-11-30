@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from holodori_l2d import cli, search, util
+from holodori_l2d import catalog, search, util
 
 
 @pytest.fixture
@@ -70,7 +70,9 @@ def test_refresh_replaces_invalid_cache_and_keeps_cards_missing_translation(tmp_
     monkeypatch.setattr(search.master, "fetch_master",
                         lambda *args, **kwargs: {"version": "test", "packs": packs})
     monkeypatch.setattr(search.master, "read_table", lambda client, table, *args: tables[table])
-    monkeypatch.setattr(search.master, "fetch_models", lambda client: (4, {"live2d_mdl_00001-nrml-0099-00"}))
+    (tmp_path / catalog.CATALOG_FILENAME).write_text(json.dumps({
+        "revisionId": 4, "assetBundles": [{"name": "live2d_mdl_00001-nrml-0099-00"}],
+    }), encoding="utf-8")
 
     index = search.load_index(tmp_path)
     assert index["catalog_revision"] == 4
@@ -102,9 +104,9 @@ def test_search_and_download_use_shared_user_cache(tmp_path, monkeypatch, capsys
         workspace = tmp_path / name
         workspace.mkdir()
         monkeypatch.chdir(workspace)
-        cache_root, catalog = cli._cache_paths(None, None)
+        cache_root, catalog_file = catalog.cache_paths(None)
         assert util.without_windows_prefix(cache_root) == user_cache.resolve()
-        assert catalog == cache_root / "octo_list.json"
+        assert catalog_file == cache_root / "octo_list.json"
         search.main()
         assert json.loads(capsys.readouterr().out)["master_version"] == "shared"
 
@@ -114,3 +116,32 @@ def test_search_and_download_use_shared_user_cache(tmp_path, monkeypatch, capsys
     search.sys.argv.extend(["--cache-root", str(legacy / "master")])
     search.main()
     assert json.loads(capsys.readouterr().out)["master_version"] == "legacy"
+
+
+def test_current_catalog_updates_cached_card_availability_offline(tmp_path, monkeypatch, tables):
+    card_model = "live2d_mdl_00001-uniq-0123-00"
+    new_costume = "live2d_mdl_00001-nrml-0333-00"
+    rows = search.join_cards(tables, {card_model})
+    master_root = tmp_path / "master"
+    master_root.mkdir()
+    path = master_root / "cards-chs.json"
+    cached = {"schema_version": search.SCHEMA_VERSION, "language": "chs", "catalog_revision": 3,
+              "cards": rows, "models": [rows[0]]}
+    path.write_text(json.dumps(cached), encoding="utf-8")
+    filename = tmp_path / catalog.CATALOG_FILENAME
+    filename.write_text(json.dumps({
+        "revisionId": 4, "assetBundles": [{"name": new_costume}],
+    }), encoding="utf-8")
+    monkeypatch.setattr(catalog, "_fetch", lambda: pytest.fail("Expected a shared catalog cache hit"))
+    monkeypatch.setattr(search, "_fetch_index", lambda *args: pytest.fail("Expected cached master data"))
+
+    index = search.load_index(master_root)
+    assert index["catalog_revision"] == 4
+    assert not index["cards"][0]["model_exists"]
+    assert [row["resource_name"] for row in index["models"]] == [new_costume]
+    assert index["models"][0]["character"] == rows[0]["character"]
+
+    custom = tmp_path / "custom.json"
+    custom.write_text(json.dumps({"revisionId": 3, "assetBundles": [{"name": card_model}]}), encoding="utf-8")
+    assert search.load_index(master_root, catalog_path=custom)["cards"][0]["model_exists"]
+    assert json.loads(path.read_text(encoding="utf-8")) == cached

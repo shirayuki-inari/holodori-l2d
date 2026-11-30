@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from holodori_l2d import character_pack, cli, vtube
+from holodori_l2d import character_pack, export, vtube
 
 
 @pytest.fixture
@@ -38,8 +38,8 @@ def prepare(monkeypatch):
         (folder / ".holodori-model.json").write_text(json.dumps(options["card_info"]))
         return {"output_dir": str(folder), "asset_id": asset_id.removeprefix("live2d_mdl_")}
 
-    monkeypatch.setattr(cli, "prepare", fake_prepare)
-    monkeypatch.setattr(cli, "prefetch", lambda models, **options: None)
+    monkeypatch.setattr(export, "prepare", fake_prepare)
+    monkeypatch.setattr(export, "prefetch", lambda models, **options: None)
     return calls
 
 

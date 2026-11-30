@@ -148,7 +148,7 @@ holodori-l2d-rebuild "D:\extracted\live2d_mdl_04016-uniq-0079-00" -o "D:\exports
 
 ## 数据来源与隐私
 
-卡牌搜索从游戏官方接口获取主数据与模型列表。下载时使用 [holodori-asset-tools](https://github.com/HolodoriDB/holodori-asset-tools) 刷新资源索引并提取资源。刷新索引会先从 HolodoriDB 的 GitHub 仓库读取客户端版本和 Octo 配置，再向游戏官方接口获取索引。工具不需要游戏账号或登录信息。
+卡牌搜索从游戏官方接口获取主数据。搜索和下载共用从官方接口获取的 Octo 资源索引，指定 `--catalog` 时两者都使用该文件。刷新索引会先从 HolodoriDB 的 GitHub 仓库读取客户端版本和 Octo 配置。资源解密和提取使用 [holodori-asset-tools](https://github.com/HolodoriDB/holodori-asset-tools)。工具不需要游戏账号或登录信息。
 
 下载和查询在不同工作目录之间共用缓存。Windows 默认使用 `%LOCALAPPDATA%\holodori-l2d\Cache`，macOS 使用 `~/Library/Caches/holodori-l2d`，Linux 使用 `$XDG_CACHE_HOME/holodori-l2d`（默认 `~/.cache/holodori-l2d`）。查询数据在缓存的 `master/` 子目录，之后可离线搜索。
 

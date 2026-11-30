@@ -6,6 +6,7 @@ import json
 import zipfile
 from pathlib import Path
 
+from .export import download_cards
 from .naming import candidates, card_filename, list_names
 from .search import character_label, normalize
 from .util import display_path, filesystem_path, json_bytes, output_dir, status, without_windows_prefix, write_zip
@@ -85,8 +86,6 @@ def character_models(index: dict, character_id: str) -> list[dict]:
 
 
 def download_character(character_id: str, index: dict, **options) -> dict:
-    from .interactive import download_cards
-
     rows = character_models(index, character_id)
     if not rows:
         raise ValueError(f"资源目录中未找到此角色的模型：{character_id}")

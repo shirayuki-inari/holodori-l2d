@@ -150,7 +150,7 @@ For experimental motion conversion, pass the original `live2d_mot_*` Unity bundl
 
 ## Data sources and privacy
 
-Card search reads master data and the model list from the game's official APIs. Downloads use [holodori-asset-tools](https://github.com/HolodoriDB/holodori-asset-tools) to refresh the asset index and extract assets. Refreshing the download index reads client version and Octo configuration from HolodoriDB's GitHub repository before requesting the index from the official API. No game account or login is needed.
+Card search reads master data from the game's official API. Search and downloads share the official Octo asset catalog, and both use the same file when you pass `--catalog`. Refreshing the catalog first reads client version and Octo configuration from HolodoriDB's GitHub repository. Asset decryption and extraction use [holodori-asset-tools](https://github.com/HolodoriDB/holodori-asset-tools). No game account or login is needed.
 
 Downloads and searches share a cache across working directories. The default is `%LOCALAPPDATA%\holodori-l2d\Cache` on Windows, `~/Library/Caches/holodori-l2d` on macOS, and `$XDG_CACHE_HOME/holodori-l2d` on Linux (defaults to `~/.cache/holodori-l2d`). The `master/` subdirectory stores the data used for offline searches.
 

@@ -9,7 +9,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import master
+from . import catalog, master
 from .naming import card_model_id
 from .util import cache_dir, filesystem_path, json_bytes, status, use_utf8_stdio, write_atomic
 
@@ -92,22 +92,50 @@ def join_models(tables: dict[str, list[dict]], models: set[str], cards: list[dic
         character_id = "chr-" + model_id.split("-", 1)[0]
         costume = costumes.get(model_id, {})
         character, english = characters.get(character_id, (None, None))
-        result.append({
-            "name": costume_names.get(costume.get("name_lang_id")) or model_id,
-            "character": character or character_id,
-            "character_en": english,
-            "character_id": character_id, "card_id": None, "model_id": model_id,
-            "resource_name": resource, "model_exists": True, "mapping_source": "catalog_costume",
-        })
+        result.append(_costume_model(resource, costume_names.get(costume.get("name_lang_id")), character, english))
     return result
 
 
+def _costume_model(resource: str, name: str | None, character: str | None, english: str | None) -> dict:
+    model_id = resource.removeprefix("live2d_mdl_")
+    character_id = "chr-" + model_id.split("-", 1)[0]
+    return {
+        "name": name or model_id, "character": character or character_id, "character_en": english,
+        "character_id": character_id, "card_id": None, "model_id": model_id,
+        "resource_name": resource, "model_exists": True, "mapping_source": "catalog_costume",
+    }
+
+
+def _current_models(index: dict, snapshot: catalog.Catalog) -> dict:
+    models = snapshot.models
+    cards = [{**row, "model_exists": row.get("resource_name") in models} for row in index["cards"]]
+    known_models = {row["resource_name"]: row for row in index.get("models", []) if row.get("resource_name")}
+    cards_by_resource = {}
+    characters = {}
+    for row in [*cards, *known_models.values()]:
+        if row.get("resource_name") in models:
+            cards_by_resource.setdefault(row["resource_name"], row)
+        if row.get("character"):
+            characters.setdefault(row.get("character_id"), (row["character"], row.get("character_en")))
+
+    current = []
+    for resource in sorted(models):
+        row = cards_by_resource.get(resource)
+        if row is None:
+            character_id = "chr-" + resource.removeprefix("live2d_mdl_").split("-", 1)[0]
+            row = _costume_model(resource, None, *characters.get(character_id, (None, None)))
+        current.append(row)
+    return {**index, "cards": cards, "models": current, "catalog_revision": snapshot.revisionId}
+
+
 def load_index(cache_root: Path, *, language: str = "chs", refresh: bool = False,
-               app_version: str = master.APP_VERSION) -> dict:
+               app_version: str = master.APP_VERSION, catalog_path: Path | None = None) -> dict:
     if language not in LANGUAGES:
         raise ValueError("语言应为 chs 或 cht")
     cache_root = filesystem_path(cache_root)
     path = cache_root / f"cards-{language}.json"
+    catalog_root = cache_root.parent if cache_root.name == "master" else cache_root
+    catalog_file = filesystem_path(catalog_path) if catalog_path is not None else catalog_root / catalog.CATALOG_FILENAME
     cached = {}
     if path.exists() and not refresh:
         try:
@@ -115,23 +143,27 @@ def load_index(cache_root: Path, *, language: str = "chs", refresh: bool = False
         except (OSError, ValueError):
             value = None
         if (isinstance(value, dict) and isinstance(value.get("schema_version"), int)
-                and isinstance(value.get("cards"), list)):
+                and all(isinstance(rows, list) and all(isinstance(row, dict) for row in rows)
+                        for rows in (value.get("cards"), value.get("models", [])))):
             cached = value
         if cached.get("language") != language:
             cached = {}
         elif cached.get("schema_version") == SCHEMA_VERSION:
-            return cached
+            snapshot = (catalog.Catalog.load(catalog_file) if catalog_path is not None
+                        else catalog.read_cached(catalog_file))
+            return _current_models(cached, snapshot) if snapshot is not None else cached
     # Rebuild an old or damaged cache automatically; it is replaced only after success.
     try:
-        return _fetch_index(path, cache_root, language, app_version)
+        snapshot = catalog.load_catalog(catalog_file, refreshable=catalog_path is None, refresh=refresh)
+        return _fetch_index(path, cache_root, language, app_version, snapshot)
     except Exception as error:
-        if cached.get("schema_version") not in READABLE_SCHEMAS:
+        if catalog_path is not None or cached.get("schema_version") not in READABLE_SCHEMAS:
             raise
         print(f"卡牌目录升级失败，暂用旧缓存（部分搜索功能不可用）：{error}", file=sys.stderr)
         return cached
 
 
-def _fetch_index(path: Path, cache_root: Path, language: str, app_version: str) -> dict:
+def _fetch_index(path: Path, cache_root: Path, language: str, app_version: str, snapshot: catalog.Catalog) -> dict:
     import httpx
 
     manifest = master.fetch_master(language, app_version, version_cache=cache_root / "app-version.txt")
@@ -146,7 +178,7 @@ def _fetch_index(path: Path, cache_root: Path, language: str, app_version: str) 
                                      SCHEMAS["Lang" if label.startswith("Lang") else label], cache_root)
             for label, pack in packs.items()
         }
-        revision, models = master.fetch_models(client)
+    models = snapshot.models
     rows = join_cards(tables, models)
     if not any(row["name"] for row in rows):
         raise ValueError("卡牌名称表为空，未更新缓存")
@@ -155,7 +187,7 @@ def _fetch_index(path: Path, cache_root: Path, language: str, app_version: str) 
             row["name"] = row["card_id"]
     data = {
         "schema_version": SCHEMA_VERSION, "language": language,
-        "master_version": manifest["version"], "catalog_revision": revision,
+        "master_version": manifest["version"], "catalog_revision": snapshot.revisionId,
         "fetched_at": datetime.now(timezone.utc).isoformat(), "cards": rows,
         "models": join_models(tables, models, rows),
     }
@@ -199,13 +231,15 @@ def main() -> None:
     parser.add_argument("--app-version", default=master.APP_VERSION,
                         help="游戏客户端版本（默认 auto，过期时自动查询官方商店）")
     parser.add_argument("--cache-root", type=Path, help="查询缓存目录（默认用户缓存目录下的 master）")
+    parser.add_argument("--catalog", type=Path, help="指定游戏资源索引文件")
     args = parser.parse_args()
     try:
         if not normalize(args.query):
             raise ValueError("搜索词不能为空")  # Fail before any network access.
         cache_root = args.cache_root if args.cache_root is not None else cache_dir() / "master"
         with status.scope(""):
-            index = load_index(cache_root, language=args.lang, refresh=args.refresh, app_version=args.app_version)
+            index = load_index(cache_root, language=args.lang, refresh=args.refresh, app_version=args.app_version,
+                               catalog_path=args.catalog)
         results = search_cards(index, args.query, args.character)
     except ImportError:
         parser.exit(1, '缺少查询依赖，请运行：python -m pip install -e .\n')

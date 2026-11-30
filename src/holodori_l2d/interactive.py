@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import sys
 from dataclasses import dataclass
-from datetime import datetime
 
 from . import search
-from .naming import export_key, export_names, exported_keys
+from .export import download_cards
+from .naming import export_key, exported_keys
 from .search import character_label, downloadable
-from .util import cache_dir, output_dir, report_item, report_summary, status, summarize
+from .util import cache_dir, output_dir, status, summarize
 
 
 HELP = ("↑↓ 移动  空格 多选  A 全选/清空  Enter 下载（未勾选时下载当前项）  Z 开关 ZIP 打包  "
@@ -118,41 +118,6 @@ def select_cards(rows: list[dict], *, exported: set[str] = frozenset(), settings
     ).run()
 
 
-def download_cards(rows: list[dict], index: dict, *, make_zip: bool = False, **options) -> dict:
-    """Export each row into its own folder; ``make_zip`` packs all successful ones into one ZIP."""
-    from .cli import bundle_exports, prefetch, prepare
-
-    options.setdefault("catalog_revision", index.get("catalog_revision") or 0)
-    root = output_dir(options.get("output_root"))
-    prefetch([(row["resource_name"], row["card_id"]) for row in rows if downloadable(row)], **options)
-    names = export_names(rows, search.browse_rows(index), root)
-    results = []
-    for number, (row, (folder, title)) in enumerate(zip(rows, names, strict=True), 1):
-        label = f"[{number}/{len(rows)}] {row['name']} · {character_label(row)}"
-        item = {"card_id": row["card_id"], "name": row["name"]}
-        with status.scope(label):
-            try:
-                if not downloadable(row):
-                    raise ValueError("资源索引中没有此卡牌的模型")
-                card_info = {"card_id": row["card_id"], "export_id": export_key(row),
-                             "card_name": row["name"], "resource_name": row["resource_name"]}
-                item["result"] = prepare(row["resource_name"], output_name=folder, model_name=title,
-                                         card_info=card_info, make_zip=False, **options)
-                item["status"] = "ok"
-            except Exception as error:
-                item.update(status="error", error=str(error))
-        results.append(item)
-        report_item(label, item)
-    summary = summarize(results)
-    report_summary(summary)
-    if make_zip:
-        archive = bundle_exports(results, root, datetime.now().strftime("live2d_%Y%m%d-%H%M%S"),
-                                 force=bool(options.get("force")))
-        if archive is not None:
-            summary["zip"] = str(archive)
-    return summary
-
-
 def _pack_character(character_id: str, index: dict, prompt, **options) -> dict | None:
     from .character_pack import character_models, download_character
 
@@ -177,7 +142,8 @@ def run(query: str | None, *, language: str, character: str | None,
     status.update("正在加载卡牌目录……")
     try:
         index = search.load_index(cache_dir(options.get("cache_root")) / "master",
-                                  language=language, refresh=refresh, app_version=app_version)
+                                  language=language, refresh=refresh, app_version=app_version,
+                                  catalog_path=options.get("catalog_path"))
     except ImportError:
         raise
     except Exception as error:
