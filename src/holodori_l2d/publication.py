@@ -7,9 +7,11 @@ import shutil
 import tempfile
 from pathlib import Path
 
+from .util import has_link
+
 
 def check_output_folder(destination: Path) -> None:
-    if destination.resolve() != destination or (destination.exists() and not destination.is_dir()):
+    if has_link(destination) or (destination.exists() and not destination.is_dir()):
         raise ValueError(f"输出路径不是普通目录：{destination}")
 
 
@@ -27,8 +29,8 @@ def _install(staged: Path, destination: Path, changed: list[str], stale: list[st
     # Backups outlive the staging directory if restoration fails or is interrupted.
     backups = Path(tempfile.mkdtemp(prefix=".holodori-backup-", dir=destination.parent))
     applied: list[tuple[Path, Path | None]] = []
-    new_parents = []
-    changes = [(name, staged / name) for name in changed]
+    new_parents: list[Path] = []
+    changes: list[tuple[str, Path | None]] = [(name, staged / name) for name in changed]
     changes.extend((name, None) for name in stale)
     if record is not None:
         changes.append((record, staged / record))
@@ -85,7 +87,7 @@ def publish_files(staged: Path, destination: Path, files: list[str], *, force: b
     changed = []
     for name in [*files, *([record] if record is not None else [])]:
         target = destination / name
-        if target.resolve() != target or target.is_symlink() or (target.exists() and not target.is_file()):
+        if has_link(target, root=destination) or (target.exists() and not target.is_file()):
             raise ValueError(f"输出路径不是普通文件：{target}")
         if target.is_file():
             if filecmp.cmp(staged / name, target, shallow=False):

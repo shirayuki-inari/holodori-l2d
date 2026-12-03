@@ -26,7 +26,7 @@ from ijson.common import ObjectBuilder
 from .assets import unity_loading
 from .naming import validate_name
 from .publication import check_output_folder, publish_files
-from .util import filesystem_path, path_lock, use_utf8_stdio, write_checked
+from .util import filename_key, filesystem_path, is_link, path_lock, use_utf8_stdio, write_checked
 
 
 BLENDS = {0: "Overwrite", 1: "Add", 2: "Multiply"}
@@ -182,11 +182,14 @@ def _motion_json(bundle_path: Path) -> tuple[str, dict]:
     constants = data["m_ConstantClip"]["data"]
     start_time = muscle["m_StartTime"]
     duration = muscle["m_StopTime"] - start_time
-    if duration <= 0:
+    if not math.isfinite(duration) or duration <= 0:
         raise ValueError(f"动作时长无效：{bundle_path}")
-    keys_by_index: dict[int, list[tuple[float, float, tuple[float, ...]]]] = {}
-    for time, keys in _streamed_frames(streamed["data"]):
-        for index, (value, coefficients) in keys.items():
+    fps = clip["m_SampleRate"]
+    if not math.isfinite(fps) or fps <= 0:
+        raise ValueError(f"动作帧率无效：{bundle_path}")
+    keys_by_index: dict[int, list[tuple[float, float, tuple[float, ...] | None]]] = {}
+    for time, frame_keys in _streamed_frames(streamed["data"]):
+        for index, (value, coefficients) in frame_keys.items():
             if not 0 <= index < streamed["curveCount"]:
                 raise ValueError(f"动作流曲线索引无效：{index}")
             keys_by_index.setdefault(index, []).append((time - start_time, value, coefficients))
@@ -194,15 +197,21 @@ def _motion_json(bundle_path: Path) -> tuple[str, dict]:
     # Unity stores dense curves as consecutive samples, and constants after
     # streamed+dense binding indices. Most Holodori clips use all three kinds.
     dense_count = dense["m_CurveCount"]
+    frames = dense.get("m_FrameCount", 0)
+    rate = dense.get("m_SampleRate", 0)
+    begin = dense.get("m_BeginTime", 0)
+    sample_array = dense.get("m_SampleArray", [])
+    if (not 0 <= dense_count <= len(bindings) or frames < 0
+            or (dense_count and (not frames or not math.isfinite(rate) or rate <= 0
+                                 or not math.isfinite(begin) or len(sample_array) < frames * dense_count))):
+        raise ValueError(f"动作密集曲线采样无效：{bundle_path}")
     for index in range(dense_count):
-        samples = [
-            (
-                dense["m_BeginTime"] - start_time + frame / dense["m_SampleRate"],
-                dense["m_SampleArray"][frame * dense_count + index],
-                None,
-            )
-            for frame in range(dense["m_FrameCount"])
+        samples: list[tuple[float, float, tuple[float, ...] | None]] = [
+            (begin - start_time + frame / rate, sample_array[frame * dense_count + index], None)
+            for frame in range(frames)
         ]
+        if not all(math.isfinite(time) and math.isfinite(value) for time, value, _ in samples):
+            raise ValueError(f"动作密集曲线包含非有限值：{bundle_path}")
         keys_by_index[streamed["curveCount"] + index] = samples
     for index, value in enumerate(constants):
         keys_by_index[streamed["curveCount"] + dense_count + index] = [
@@ -222,6 +231,8 @@ def _motion_json(bundle_path: Path) -> tuple[str, dict]:
         keys = sorted((k for k in keyframes if 0 <= k[0] <= duration + 0.001), key=lambda k: k[0])
         if not keys:
             continue
+        if not all(math.isfinite(value) for _, value, _ in keys):
+            raise ValueError(f"动作曲线包含非有限值：{bundle_path}")
         segments: list[float | int] = [keys[0][0], keys[0][1]]
         point_count += 1
         for left, right in pairwise(keys):
@@ -235,11 +246,9 @@ def _motion_json(bundle_path: Path) -> tuple[str, dict]:
                 segments.extend((kind, t1, v1))
                 point_count += 1
             else:
-                out_slope = coeff[2]
-                inv_dt2 = 1.0 / (dt * dt)
-                in_slope = (3 * (v1 - v0) - 2 * out_slope * dt - coeff[1] / inv_dt2) / dt
-                control1 = v0 + out_slope * dt / 3
-                control2 = v1 - in_slope * dt / 3
+                tangent = coeff[2] * dt
+                control1 = v0 + tangent / 3
+                control2 = v0 + (2 * tangent + coeff[1] * dt * dt) / 3
                 if not all(math.isfinite(x) for x in (control1, control2)):
                     segments.extend((0, t1, v1))
                     point_count += 1
@@ -257,7 +266,7 @@ def _motion_json(bundle_path: Path) -> tuple[str, dict]:
         "Version": 3,
         "Meta": {
             "Duration": duration,
-            "Fps": clip["m_SampleRate"],
+            "Fps": fps,
             "Loop": bool(muscle["m_LoopTime"]),
             "AreBeziersRestricted": True,
             "CurveCount": len(curves),
@@ -284,9 +293,12 @@ def _convert_motion(bundle: Path) -> tuple[str, dict]:
 
 def _write_expressions(model_dir: Path, char_id: str, write_json) -> tuple[list[dict], set[str]]:
     """Convert this character's extracted expressions; return references and parameter IDs."""
-    expressions, parameter_ids = [], set()
+    expressions = []
+    parameter_ids: set[str] = set()
     for folder in sorted(model_dir.parent.glob(f"live2d_exp_*_{char_id}_000")):
         source = folder / f"{folder.name}.json"
+        if is_link(folder) or is_link(source):
+            raise ValueError(f"表情来源不是普通文件：{source}")
         if not source.is_file():
             continue
         data = json.loads(source.read_text(encoding="utf-8"))
@@ -295,6 +307,7 @@ def _write_expressions(model_dir: Path, char_id: str, write_json) -> tuple[list[
         if data.get("Type") != "Live2D Expression":
             continue
         label = folder.name.removeprefix("live2d_exp_").removesuffix(f"_{char_id}_000")
+        validate_name(label)
         params = [{"Id": x["Id"], "Value": x["Value"], "Blend": BLENDS[x["Blend"]]} for x in data["Parameters"]]
         parameter_ids.update(x["Id"] for x in params)
         file = f"expressions/{label}.exp3.json"
@@ -314,12 +327,13 @@ def _write_motions(bundles, write_json) -> dict[str, list[dict]]:
         name, motion = _convert_motion(bundle)
         if not re.fullmatch(r"[\w.-]+", name):
             raise ValueError(f"不安全的动作文件名：{name!r}")
+        validate_name(name)
         stem = name
         suffix = 2
-        while stem.casefold() in used_names:
+        while filename_key(stem) in used_names:
             stem = f"{name}-{suffix}"
             suffix += 1
-        used_names.add(stem.casefold())
+        used_names.add(filename_key(stem))
         file = f"motions/{stem}.motion3.json"
         write_json(file, motion)
         group = "Idle" if "_idle-" in name else name.removeprefix("live2d_mot_").split("-", 1)[0].capitalize()
@@ -402,7 +416,7 @@ def build_model(
     model_dir = filesystem_path(model_dir)
     result_dir = output_dir
     output_dir = filesystem_path(output_dir)
-    if not model_dir.is_dir():
+    if is_link(model_dir) or not model_dir.is_dir():
         raise ValueError(f"找不到已提取的模型目录：{model_dir}")
     match = re.fullmatch(r"live2d_mdl_(\d{5})-.+", model_dir.name)
     if not match:
@@ -419,7 +433,9 @@ def build_model(
 
     moc = None
     rig = None
-    for path in model_dir.glob("*.json"):
+    for path in sorted(model_dir.glob("*.json")):
+        if is_link(path):
+            raise ValueError(f"模型来源不是普通文件：{path}")
         name, model_bytes, physics = _read_model_json(path)
         if model_bytes is not None:
             if moc is not None:
@@ -444,6 +460,8 @@ def build_model(
         raise ValueError("模型包内未找到纹理 PNG")
     texture_folder = model_name + ".4096"
     for source in textures:
+        if is_link(source):
+            raise ValueError(f"纹理来源不是普通文件：{source}")
         write(f"{texture_folder}/{source.name}", source.read_bytes())
 
     references: dict[str, object] = {
@@ -493,7 +511,7 @@ def rebuild(
     model_name: str | None = None,
 ) -> dict:
     native_output = filesystem_path(output_dir)
-    if native_output.is_symlink():
+    if is_link(native_output):
         raise ValueError(f"输出路径不是普通目录：{output_dir}")
     destination = native_output.resolve()
     check_output_folder(destination)
@@ -524,14 +542,23 @@ def main() -> None:
     )
     parser.add_argument("--force", action="store_true", help="覆盖输出目录中同名文件")
     args = parser.parse_args()
-    summary = rebuild(
-        args.model_dir,
-        args.output_dir,
-        motion_bundles=args.motion_bundle,
-        motion_directory=args.motion_dir,
-        motion_pattern=args.motion_pattern,
-        force=args.force,
-    )
+    try:
+        summary = rebuild(
+            args.model_dir,
+            args.output_dir,
+            motion_bundles=args.motion_bundle,
+            motion_directory=args.motion_dir,
+            motion_pattern=args.motion_pattern,
+            force=args.force,
+        )
+    except KeyboardInterrupt:
+        parser.exit(130, "已取消。\n")
+    except ModuleNotFoundError as error:
+        if error.name not in {"holodori_asset_tools", "UnityPy", "cricodecs", "fmod_toolkit", "pyfmodex"}:
+            raise
+        parser.exit(1, f"缺少资源依赖 {error.name}，请按 README 的安装命令安装 [assets]。\n")
+    except (ValueError, RuntimeError, OSError, KeyError, IndexError, TypeError, ArithmeticError) as error:
+        parser.exit(1, f"错误：{error}\n")
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 
 

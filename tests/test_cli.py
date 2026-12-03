@@ -78,6 +78,22 @@ def test_extract_objects_rejects_invalid_file_names(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+def test_extract_objects_preserves_dotted_names_and_reports_collisions(tmp_path):
+    def mono(name, payload):
+        return types.SimpleNamespace(
+            type=types.SimpleNamespace(name="MonoBehaviour"), path_id=1,
+            read=lambda: types.SimpleNamespace(m_Name=name), read_typetree=lambda: {"value": payload},
+        )
+
+    assets._extract_objects([mono("model.v1", 1), mono("model.v2", 2), mono("other.json", 3)], tmp_path)
+    assert {path.name: json.loads(path.read_text())["value"] for path in tmp_path.iterdir()} == {
+        "model.v1.json": 1, "model.v2.json": 2, "other.json": 3,
+    }
+    with pytest.raises(ValueError, match="文件名冲突"):
+        assets._extract_objects([mono("Model.v1", 4)], tmp_path)
+    assert json.loads((tmp_path / "model.v1.json").read_text())["value"] == 1
+
+
 @pytest.mark.parametrize("long_paths", [False, True], ids=["regular-paths", "long-paths"])
 def test_prepare_offline_with_synthetic_assets(tmp_path, monkeypatch, asset_tools, long_paths):
     card_id, folder_name, title = "04016-5-uniq-0079-00", "中文卡牌♡（角色）", "中文卡牌♡"
@@ -175,6 +191,7 @@ def test_remove_stale_only_deletes_previously_generated_files(tmp_path):
     (folder / "model.moc3").write_bytes(b"MOC3")
     (folder / "user-notes.txt").write_text("keep")
     (folder / "model.vtube.json").write_text("{}")
+    (folder / "icon.jpg").write_bytes(b"previous icon")
     (tmp_path / "outside.txt").write_text("keep")
     (folder / ".holodori-model.json").write_text(json.dumps({"files": [
         "model.moc3", "motions/old.motion3.json", "../outside.txt"]}))
@@ -186,7 +203,7 @@ def test_remove_stale_only_deletes_previously_generated_files(tmp_path):
     record = folder / ".holodori-model.json"
     data = json.loads(record.read_text(encoding="utf-8"))
     record.write_text(json.dumps({**data, "export_id": "card-x",
-                                  "files": [*data["files"], 7, "\0invalid", "model.vtube.json"]}), encoding="utf-8")
+                                  "files": [*data["files"], 7, "\0invalid", "model.vtube.json", "icon.jpg"]}), encoding="utf-8")
     _, removed = export.publish_export(staged, folder, [model.name, "model.moc3"], model,
                                        {"export_id": "card-x", "files": [model.name, "model.moc3"]},
                                        force=False)
@@ -194,6 +211,7 @@ def test_remove_stale_only_deletes_previously_generated_files(tmp_path):
     assert not (folder / "motions").exists()  # Emptied generated folders are removed too.
     assert (folder / "model.moc3").exists() and (folder / "user-notes.txt").exists()
     assert (folder / "model.vtube.json").exists() and (tmp_path / "outside.txt").exists()
+    assert (folder / "icon.jpg").read_bytes() == b"previous icon"
     # Exports from older versions carry no file list, so nothing is removed.
     record.write_text(json.dumps({"card_id": "card-x"}), encoding="utf-8")
     assert export._stale_files(folder, []) == []
@@ -220,7 +238,6 @@ def test_fetch_bundles_retries_transient_responses_and_checks_integrity(tmp_path
 
     real_client = httpx.Client
     monkeypatch.setattr(assets.httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler)))
-    monkeypatch.setattr(assets.time, "sleep", lambda _: None)
     jobs = {}
     for name in responses:
         expected = data.upper() if name == "decrypted" else data
@@ -265,7 +282,6 @@ def test_cdn_disconnect_retries_only_interrupted_download(tmp_path, monkeypatch,
         return real_client(**options, transport=httpx.MockTransport(handler))
 
     monkeypatch.setattr(assets.httpx, "Client", client)
-    monkeypatch.setattr(assets.time, "sleep", lambda _delay: None)
     names = ("interrupted", "other")
     jobs = [(AssetEntry(name, url=f"https://cdn.test/{name}", size=len(payload)), tmp_path / name)
             for name in names]
@@ -290,9 +306,12 @@ def test_cancelled_download_does_not_publish_partial_bundle(tmp_path, monkeypatc
 
     class Client(httpx.Client):
         def close(self):
+            closed.append(True)
             release.set()
             super().close()
+            raise RuntimeError("proxy closed the connection")
 
+    closed = []
     def interrupt(*_args, **_kwargs):
         assert receiving.wait(5)
         raise KeyboardInterrupt
@@ -304,6 +323,7 @@ def test_cancelled_download_does_not_publish_partial_bundle(tmp_path, monkeypatc
     with pytest.raises(KeyboardInterrupt):
         assets._fetch_bundles([(entry, tmp_path / "bundle")])
     assert not list(tmp_path.iterdir())
+    assert closed == [True]
 
 
 def test_large_bundle_streams_to_cache_and_does_not_retry_disk_errors(tmp_path, monkeypatch, asset_tools):
@@ -455,6 +475,48 @@ def test_batch_json_excludes_progress_and_keeps_batch_zip_name(tmp_path, monkeyp
     result = json.loads(output.out)
     assert result["succeeded"] == 1 and Path(result["zip"]).name == "batch.zip"
     assert "已保存" in output.err
+
+
+def test_batch_prefetches_only_valid_unique_rows_and_uses_cached_card_model(tmp_path, monkeypatch, asset_tools):
+    batch = tmp_path / "batch.txt"
+    batch.write_text("04016-5-uniq-0079-00 First\ninvalid bad\n"
+                     "04016-uniq-0079-00 first\n04017-uniq-0080-00 second\n", encoding="utf-8")
+    reward = "live2d_mdl_04016-uniq-0001-00"
+    model = "live2d_mdl_04017-uniq-0080-00"
+    exact = "img_card_live_thumb_04016-5-uniq-0079-00"
+    inferred = "img_card_live_thumb_04017-3-uniq-0080-00"
+    selected = []
+    calls = []
+
+    monkeypatch.setattr(export.search, "cached_card", lambda *args: {"resource_name": reward})
+    monkeypatch.setattr(catalog, "load_catalog",
+                        lambda *args, **kwargs: AssetCatalog(2, list(map(AssetEntry, (reward, model, exact, inferred)))))
+    monkeypatch.setattr(assets, "download", lambda _root, _catalog, names: selected.extend(names))
+
+    def prepare(asset_id, **kwargs):
+        assert selected == [reward, exact, model, inferred]
+        calls.append(asset_id)
+        return {}
+
+    monkeypatch.setattr(cli, "prepare", prepare)
+    summary = cli.prepare_batch(batch, cache_root=tmp_path)
+    assert calls == ["04016-5-uniq-0079-00", "04017-uniq-0080-00"]
+    assert [item["status"] for item in summary["results"]] == ["ok", "error", "error", "ok"]
+    with pytest.raises(ValueError, match="无效或不安全"):
+        cli.prepare_batch(tmp_path / "CON.txt", make_zip=True, cache_root=tmp_path)
+
+
+@pytest.mark.parametrize("args,option", [
+    (["--json"], "--json"),
+    (["--batch", "batch.txt", "--character", "00001"], "--character"),
+    (["04016-uniq-0079-00", "--app-version", "auto"], "--app-version"),
+])
+def test_cli_rejects_flags_outside_their_mode(monkeypatch, capsys, args, option):
+    monkeypatch.setattr(sys, "argv", ["holodori-l2d", *args])
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 2
+    assert option in capsys.readouterr().err
 
 
 def test_scripted_interrupt_returns_130(tmp_path, monkeypatch, capsys):

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import catalog, master
 from .naming import card_model_id
-from .util import cache_dir, filesystem_path, json_bytes, status, use_utf8_stdio, write_atomic
+from .util import cache_dir, filesystem_path, json_bytes, path_lock, status, use_utf8_stdio, write_atomic
 
 
 SCHEMAS = {
@@ -61,7 +61,7 @@ def join_cards(tables: dict[str, list[dict]], models: set[str]) -> list[dict]:
             model_id = card_model_id(card.get("asset_id", ""))
             source = "card_asset_convention"
         resource = f"live2d_mdl_{model_id}" if model_id else None
-        character, english = characters.get(card.get("character_id"), (None, None))
+        character, english = characters.get(card.get("character_id", ""), (None, None))
         results.append({
             "name": names.get(card.get("name_lang_id")) or None,
             "character": character,
@@ -78,10 +78,10 @@ def join_cards(tables: dict[str, list[dict]], models: set[str]) -> list[dict]:
 
 def join_models(tables: dict[str, list[dict]], models: set[str], cards: list[dict]) -> list[dict]:
     """Include every catalog model, including costumes with no card record."""
-    by_resource = {}
+    by_resource: dict[str | None, dict] = {}
     for row in cards:
         by_resource.setdefault(row["resource_name"], row)
-    costumes = {row["asset_id"]: row for row in tables["Costume"]}
+    costumes = {row["asset_id"]: row for row in tables["Costume"] if row.get("asset_id")}
     characters = _character_names(tables)
     costume_names = {row["id"]: row.get("text") for row in tables["LangCostume"]}
     result = []
@@ -111,8 +111,8 @@ def _current_models(index: dict, snapshot: catalog.Catalog) -> dict:
     models = snapshot.models
     cards = [{**row, "model_exists": row.get("resource_name") in models} for row in index["cards"]]
     known_models = {row["resource_name"]: row for row in index.get("models", []) if row.get("resource_name")}
-    cards_by_resource = {}
-    characters = {}
+    cards_by_resource: dict[str, dict] = {}
+    characters: dict[str | None, tuple[str | None, str | None]] = {}
     for row in [*cards, *known_models.values()]:
         if row.get("resource_name") in models:
             cards_by_resource.setdefault(row["resource_name"], row)
@@ -199,7 +199,17 @@ def load_index(cache_root: Path, *, language: str = "chs", refresh: bool = False
     try:
         if snapshot is None:
             snapshot = catalog.load_catalog(catalog_file, refresh=refresh)
-        return _fetch_index(path, cache_root, language, app_version, snapshot)
+        with path_lock(path):
+            current = _read_index(path, language)
+            if not refresh and current.get("schema_version") == SCHEMA_VERSION:
+                return _current_models(current, snapshot) if snapshot.revisionId >= current["catalog_revision"] else current
+            if current.get("catalog_revision", 0) > snapshot.revisionId:
+                newer = catalog.read_cached(catalog_file)
+                if newer is not None and newer.revisionId >= current["catalog_revision"]:
+                    snapshot = newer
+                else:
+                    return current
+            return _fetch_index(path, cache_root, language, app_version, snapshot)
     except Exception as error:
         if cached.get("schema_version") not in READABLE_SCHEMAS:
             raise
@@ -286,7 +296,7 @@ def main() -> None:
                                catalog_path=args.catalog)
         results = search_cards(index, args.query, args.character)
     except ImportError:
-        parser.exit(1, '缺少查询依赖，请运行：python -m pip install -e .\n')
+        parser.exit(1, "缺少查询依赖，请按 README 的安装命令重新安装 holodori-l2d。\n")
     except Exception as error:
         parser.exit(1, f"查询失败：{error}\n")
     print(json.dumps({

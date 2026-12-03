@@ -1,4 +1,6 @@
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -29,7 +31,9 @@ def tables():
 
 
 def test_mapping_uses_costume_and_preserves_missing_models(tables):
-    rows = search.join_cards(tables, {"live2d_mdl_00001-uniq-0123-00", "live2d_mdl_00002-nrml-0002-00"})
+    tables["Costume"].extend([{"id": "pending"}, {"id": "empty", "asset_id": ""}])
+    resources = {"live2d_mdl_00001-uniq-0123-00", "live2d_mdl_00002-nrml-0002-00", "live2d_mdl_00001-nrml-0124-00"}
+    rows = search.join_cards(tables, resources)
     assert rows[0]["model_id"] == "00001-uniq-0123-00"  # Actual relation beats card filename.
     assert rows[0]["mapping_source"] == "reward_costume"
     assert rows[0]["model_exists"] is True
@@ -40,6 +44,7 @@ def test_mapping_uses_costume_and_preserves_missing_models(tables):
     assert rows[2]["model_exists"] is False
     assert rows[3]["model_id"] == "00001-nrml-0099-00"
     assert rows[3]["model_exists"] is False
+    assert {row["resource_name"] for row in search.join_models(tables, resources, rows)} == resources
 
 
 def test_search_keeps_duplicates_filters_and_normalizes(tables):
@@ -165,3 +170,33 @@ def test_override_refresh_does_not_replace_default_card_index(tmp_path, monkeypa
     (tmp_path / catalog.CATALOG_FILENAME).mkdir()  # An unreadable implicit catalog still permits offline search.
     assert search.load_index(tmp_path)["catalog_revision"] == 120
     assert json.loads(default.read_text(encoding="utf-8")) == original
+
+
+def test_delayed_refresh_keeps_index_with_newer_catalog_revision(tmp_path, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+
+    def load_catalog(*args, **kwargs):
+        if threading.current_thread() is threading.main_thread():
+            return catalog.Catalog(2)
+        started.set()
+        assert release.wait(5)
+        return catalog.Catalog(1)
+
+    def fetch_index(path, _root, language, _version, snapshot):
+        data = {"schema_version": 3, "language": language, "catalog_revision": snapshot.revisionId,
+                "master_version": "fixture", "fetched_at": "today", "cards": [], "models": []}
+        util.write_atomic(path, util.json_bytes(data))
+        return data
+
+    monkeypatch.setattr(catalog, "load_catalog", load_catalog)
+    monkeypatch.setattr(search, "_fetch_index", fetch_index)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        delayed = pool.submit(search.load_index, tmp_path, refresh=True)
+        try:
+            assert started.wait(5)
+            newer = search.load_index(tmp_path, refresh=True)
+        finally:
+            release.set()
+        assert delayed.result() == newer
+    assert newer["catalog_revision"] == 2
+    assert json.loads((tmp_path / "cards-chs.json").read_text(encoding="utf-8")) == newer

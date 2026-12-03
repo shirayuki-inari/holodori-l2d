@@ -6,16 +6,43 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import sys
-import tempfile
 import unicodedata
 import zipfile
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from uuid import uuid4
 
 from filelock import FileLock, Timeout
 from platformdirs import user_cache_path
+
+
+def filename_key(name: str) -> str:
+    """Compare portable names across case and Unicode normalization."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).casefold())
+
+
+def is_link(path: Path) -> bool:
+    """Detect symlinks and Windows junctions without following them."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == getattr(
+        stat, "IO_REPARSE_TAG_MOUNT_POINT", -1
+    )
+
+
+def has_link(path: Path, *, root: Path | None = None) -> bool:
+    """Check the path and each parent below a trusted root."""
+    for part in (path, *path.parents):
+        if part == root:
+            break
+        if is_link(part):
+            return True
+    return False
 
 
 def _width(text: str) -> int:
@@ -23,6 +50,8 @@ def _width(text: str) -> int:
 
 
 def _clip(text: str, columns: int) -> str:
+    if columns <= 0:
+        return ""
     if _width(text) <= columns:
         return text
     while text and _width(text) > columns - 1:
@@ -54,7 +83,7 @@ class StatusLine:
     def update(self, text: str) -> None:
         if not self._live():
             return
-        text = _clip(self.prefix + text, shutil.get_terminal_size().columns - 1)
+        text = _clip(" ".join((self.prefix + text).split()), shutil.get_terminal_size().columns - 1)
         width = _width(text)
         self._stream().write("\r" + text + " " * max(self._shown - width, 0))
         self._stream().flush()
@@ -135,16 +164,22 @@ def json_bytes(value: object) -> bytes:
     return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
-def _temporary(directory: Path, suffix: str = "") -> Path:
+def _temporary(directory: Path, mode: int) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(prefix=".holodori-", suffix=suffix, dir=directory, delete=False) as file:
-        return Path(file.name)
+    while True:
+        path = directory / f".holodori-{uuid4().hex}"
+        try:
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        except FileExistsError:
+            continue
+        os.close(descriptor)
+        return path
 
 
 @contextmanager
-def atomic_destination(path: Path) -> Iterator[Path]:
+def atomic_destination(path: Path, *, mode: int = 0o600) -> Iterator[Path]:
     """Publish a temporary file after the caller finishes writing and validating it."""
-    temporary = _temporary(path.parent)
+    temporary = _temporary(path.parent, mode)
     try:
         yield temporary
         temporary.replace(path)
@@ -152,8 +187,8 @@ def atomic_destination(path: Path) -> Iterator[Path]:
         temporary.unlink(missing_ok=True)
 
 
-def write_atomic(path: Path, data: bytes | bytearray) -> None:
-    with atomic_destination(path) as temporary:
+def write_atomic(path: Path, data: bytes | bytearray, *, mode: int = 0o600) -> None:
+    with atomic_destination(path, mode=mode) as temporary:
         temporary.write_bytes(data)
 
 
@@ -164,7 +199,7 @@ def write_checked(path: Path, data: bytes | bytearray, *, force: bool) -> Path:
             return path
         if not force:
             raise ValueError(f"输出文件已存在且内容不同（可使用 --force）：{path}")
-    write_atomic(path, data)
+    write_atomic(path, data, mode=0o666)
     return path
 
 
@@ -173,12 +208,12 @@ def path_lock(path: Path, *, timeout: float = -1) -> Iterator[None]:
     """Serialize publishers across processes; the OS releases the lock on exit."""
     path = filesystem_path(path)
     directory = path.parent.resolve() / ".holodori-locks"
-    if directory.is_symlink() or directory.resolve() != directory:
+    if is_link(directory) or (directory.exists() and not directory.is_dir()):
         raise ValueError(f"写入锁目录不是普通目录：{directory}")
     directory.mkdir(parents=True, exist_ok=True)
-    key = hashlib.sha256(path.name.casefold().encode("utf-8")).hexdigest()
+    key = hashlib.sha256(filename_key(path.name).encode("utf-8")).hexdigest()
     lock_path = directory / key
-    if lock_path.is_symlink():
+    if is_link(lock_path):
         raise ValueError(f"写入锁路径不是普通文件：{lock_path}")
     lock = FileLock(str(lock_path), timeout=timeout)
     try:
@@ -196,19 +231,19 @@ def write_zip(destination: Path, folders: Iterable[Path], extra: dict[str, bytes
     """Archive regular files inside each folder and return whether a ZIP was written."""
     target = filesystem_path(destination)
     with path_lock(target):
-        if target.is_symlink() or (target.exists() and not target.is_file()):
+        if is_link(target) or (target.exists() and not target.is_file()):
             raise ValueError(f"ZIP 输出路径不是普通文件：{destination}")
         if target.exists() and not force:
             return False
-        with atomic_destination(target) as temporary, zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as archive:
+        with atomic_destination(target, mode=0o666) as temporary, zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as archive:
             for name, data in (extra or {}).items():
                 archive.writestr(name, data)
             for source in map(filesystem_path, folders):
                 folder = source.resolve()
-                if source.is_symlink() or not source.is_dir() or folder != source.parent.resolve() / source.name:
+                if is_link(source) or not source.is_dir():
                     raise ValueError(f"ZIP 来源不是普通目录：{source}")
                 for path in sorted(folder.rglob("*")):
-                    if not path.is_symlink() and path.is_file() and path.resolve() == path:
+                    if path.is_file() and not has_link(path, root=folder):
                         archive.write(path, f"{folder.name}/{path.relative_to(folder).as_posix()}")
     return True
 
