@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from holodori_l2d import character_pack, export, vtube
+from holodori_l2d.util import without_windows_prefix
 
 
 @pytest.fixture
@@ -83,8 +84,9 @@ def test_archive_collision_retry_does_not_reuse_same_name(tmp_path, index, prepa
     attempts = []
 
     def write_zip(path, *args, **kwargs):
-        attempts.append(path)
-        if path == alias:
+        reported = without_windows_prefix(path)
+        attempts.append(reported)
+        if reported == alias:
             return False
         return original(path, *args, **kwargs)
 
