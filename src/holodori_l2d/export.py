@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import re
 import tempfile
+from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from .naming import (EXPORT_INFO, card_model_id, export_key, export_names, model
 from .publication import check_output_folder, publish_files
 from .rebuild import build_model
 from .search import character_label, downloadable
-from .util import (display_path, filesystem_path, json_bytes, output_dir, path_lock, report_item, report_summary,
+from .util import (display_path, filename_key, filesystem_path, has_link, is_link, json_bytes, output_dir, path_lock, report_item, report_summary,
                    status, summarize, without_windows_prefix, write_atomic, write_zip)
 from .vtube import ensure_config
 
@@ -49,20 +50,27 @@ def _stale_files(folder: Path, files: list[str]) -> list[str]:
     if not isinstance(recorded, list):
         return []
     current = {Path(name) for name in files}
+    portable_current: dict[str, list[Path]] = defaultdict(list)
+    for name in files:
+        portable_current[filename_key(name)].append(folder / name)
     candidates = {item for item in recorded if isinstance(item, str)}
     stale = []
     for name in sorted(candidates):
         if "\0" in name:
             continue
         relative = Path(name)
-        if (relative in current or relative.is_absolute() or relative.drive or ".." in relative.parts or relative.as_posix() != name
-                or name == EXPORT_INFO or name.endswith(".vtube.json")):
+        key = filename_key(name)
+        if (relative in current or relative.is_absolute() or relative.drive or ".." in relative.parts
+                or relative.as_posix() != name or key in {EXPORT_INFO, "icon.jpg"} or key.endswith(".vtube.json")):
             continue
         path = folder / relative
         try:
-            if path.resolve() == path and path.is_file():
-                stale.append(name)
-        except (OSError, RuntimeError):  # Unreadable paths and symlink loops in old records.
+            if has_link(path, root=folder) or not path.is_file():
+                continue
+            if any(new.exists() and path.samefile(new) for new in portable_current.get(key, [])):
+                continue
+            stale.append(name)
+        except OSError:  # Unreadable paths in old records.
             continue
     return stale
 
@@ -78,16 +86,13 @@ def publish_export(staged: Path, destination: Path, files: list[str], model: Pat
             # A model-only retry must retain any specific ownership already recorded.
             info = {**previous, **info, "export_id": owner_from_info(previous)}
         config = destination / (model.name.removesuffix(".model3.json") + ".vtube.json")
-        if config.exists():
-            if not config.is_file():
-                raise ValueError(f"VTube Studio 配置路径不是文件：{config}")
-        elif not config.is_symlink():
-            ensure_config(model, existing_icon="icon.jpg" not in stale and (destination / "icon.jpg").is_file())
-            files = [*files, config.name]
-        else:
+        if is_link(config) or (config.exists() and not config.is_file()):
             raise ValueError(f"VTube Studio 配置路径不是文件：{config}")
+        if not config.exists():
+            ensure_config(model, existing_icon=(destination / "icon.jpg").is_file())
+            files = [*files, config.name]
 
-        write_atomic(staged / EXPORT_INFO, json_bytes(info))
+        write_atomic(staged / EXPORT_INFO, json_bytes(info), mode=0o666)
         publish_files(staged, destination, files, force=force, stale=stale, record=EXPORT_INFO)
         return config, stale
 
@@ -128,7 +133,7 @@ def bundle_exports(results: list[dict], root: Path, name: str, *, force: bool,
 
 def prefetch(models: list[tuple[str, str | None]], *, cache_root: Path | None = None,
              catalog_path: Path | None = None, motion_level: str | None = None,
-             catalog_revision: int = 0, **_: object) -> None:
+             catalog_revision: int = 0, language: str = "chs", **_: object) -> None:
     """Download several models' assets in one upstream call.
 
     ``models`` holds (asset ID, card ID) pairs. Failures are only reported here:
@@ -140,7 +145,15 @@ def prefetch(models: list[tuple[str, str | None]], *, cache_root: Path | None = 
         return
     try:
         cache_root, catalog_file = catalog.cache_paths(cache_root, catalog_path)
-        parsed = [(*model_id_from_input(asset_id), card_id) for asset_id, card_id in models]
+        parsed = []
+        override = catalog_file if catalog_path is not None else None
+        for asset_id, card_id in models:
+            try:
+                parsed.append((*_resolve_model(asset_id, cache_root, language, override), card_id))
+            except ValueError:
+                continue  # prepare() will report the error for this card.
+        if not parsed:
+            return
         wanted = [f"live2d_mdl_{model_id}" for model_id, _, _ in parsed]
         snapshot = catalog.load_catalog(catalog_file, wanted, refreshable=catalog_path is None,
                                         min_revision=catalog_revision)
@@ -157,6 +170,16 @@ def prefetch(models: list[tuple[str, str | None]], *, cache_root: Path | None = 
             assets.download(cache_root, snapshot, list(dict.fromkeys(selected)))
     except Exception as error:  # Best effort only: prepare() retries and reports per model.
         status.print(f"批量下载未全部完成，将逐个重试：{error}")
+
+
+def _resolve_model(asset_id: str, cache_root: Path, language: str, override: Path | None) -> tuple[str, str]:
+    if card_model_id(asset_id) is not None:
+        known = search.cached_card(cache_root / "master", asset_id, language, override)
+        if known is not None:
+            if not known["resource_name"]:
+                raise ValueError(f"卡牌目录中没有此卡牌的模型：{asset_id}")
+            return model_id_from_input(known["resource_name"])
+    return model_id_from_input(asset_id)
 
 
 def prepare(
@@ -187,15 +210,10 @@ def prepare(
     if model_name is not None:
         validate_name(model_name)
 
-    model_id, character = model_id_from_input(asset_id)
     cache_root, catalog_file = catalog.cache_paths(cache_root, catalog_path)
-    if card_info is None and card_model_id(asset_id) is not None:
-        known = search.cached_card(cache_root / "master", asset_id, language,
-                                   catalog_file if catalog_path is not None else None)
-        if known is not None:
-            if not known["resource_name"]:
-                raise ValueError(f"卡牌目录中没有此卡牌的模型：{asset_id}")
-            model_id, character = model_id_from_input(known["resource_name"])
+    override = catalog_file if catalog_path is not None else None
+    model_id, character = (_resolve_model(asset_id, cache_root, language, override) if card_info is None
+                           else model_id_from_input(asset_id))
     bundle = f"live2d_mdl_{model_id}"
     card_id = card_info.get("card_id") if card_info is not None else asset_id
     destination = filesystem_path(output_dir(output_root)).resolve() / (output_name or f"live2d_{model_id}")
@@ -234,7 +252,7 @@ def prepare(
         try:
             summary = build_model(model_dir, staged, motion_bundles=[bundles[name] for name in motions],
                                   model_name=model_name)
-        except (KeyError, TypeError, OverflowError) as error:
+        except (KeyError, IndexError, TypeError, ArithmeticError) as error:
             raise ValueError(f"模型资源格式无效：{bundle}（{error}）") from error
         files = summary.pop("files")
         if thumbnail:
@@ -252,8 +270,7 @@ def prepare(
     if removed:
         summary["removed"] = removed
     summary["asset_id"] = model_id
-    if output_name is not None:
-        summary.update(card_id=card_id, output_name=output_name)
+    summary.update(card_id=card_id if card_model_id(card_id or "") else None, output_name=destination.name)
     summary["output_dir"] = str(without_windows_prefix(destination))
     if make_zip:
         archive, written = zip_exports([destination], destination.with_name(destination.name + ".zip"),
@@ -295,5 +312,5 @@ def download_cards(rows: list[dict], index: dict, *, make_zip: bool = False, **o
         archive = bundle_exports(results, root, datetime.now().strftime("live2d_%Y%m%d-%H%M%S"),
                                  force=bool(options.get("force")))
         if archive is not None:
-            summary["zip"] = str(archive)
+            summary["zip"] = str(without_windows_prefix(archive))
     return summary

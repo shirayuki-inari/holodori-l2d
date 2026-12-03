@@ -7,7 +7,6 @@ import json
 import platform
 import sys
 import threading
-import time
 import types
 import warnings
 from concurrent.futures import CancelledError, ThreadPoolExecutor, wait
@@ -18,7 +17,7 @@ import httpx
 
 from .catalog import Catalog, Entry
 from .naming import validate_name
-from .util import atomic_destination, format_size, json_bytes, status, write_atomic
+from .util import atomic_destination, filename_key, format_size, is_link, json_bytes, path_lock, status, write_atomic
 
 
 _unity_lock = threading.Lock()
@@ -82,7 +81,7 @@ def _fetch_bundles(jobs: list[tuple[Entry, Path]], *, workers: int = 8) -> dict[
                 retryable = not isinstance(failure, httpx.HTTPStatusError) or failure.response.status_code >= 500
                 if not retryable or attempt == 2:
                     raise RuntimeError(str(failure)) from failure
-                time.sleep(0.2 * 2**attempt)
+                cancelled.wait(0.2 * 2**attempt)
                 continue
             return decoded_sha.hexdigest()
         raise AssertionError("unreachable")
@@ -93,24 +92,26 @@ def _fetch_bundles(jobs: list[tuple[Entry, Path]], *, workers: int = 8) -> dict[
 
     # Keep parallel downloads on independent HTTP/1.1 connections. A CDN
     # disconnect on an HTTP/2 connection can interrupt every multiplexed download.
-    with httpx.Client(http2=False, timeout=120, follow_redirects=True) as client:
-        pool = ThreadPoolExecutor(max_workers=workers)
+    client = httpx.Client(http2=False, timeout=120, follow_redirects=True)
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
         futures = [pool.submit(fetch, client, entry, path) for entry, path in jobs]
         pending = set(futures)
+        while pending:
+            _, pending = wait(pending, timeout=0.2)
+            show(len(jobs) - len(pending))
+    except BaseException:
+        cancelled.set()
         try:
-            while pending:
-                _, pending = wait(pending, timeout=0.2)
-                show(len(jobs) - len(pending))
-        except BaseException:
-            cancelled.set()
-            try:
-                client.close()
-            except (OSError, httpx.TransportError):
-                pass  # Keep the original cancellation error when closing a broken connection.
-            finally:
-                pool.shutdown(cancel_futures=True)
-            raise
+            client.close()
+        except Exception:
+            pass  # Preserve the original cancellation error.
+        finally:
+            pool.shutdown(cancel_futures=True)
+        raise
+    else:
         pool.shutdown()
+        client.close()
     errors = [f"{entry.name}：{error}" for (entry, _), future in zip(jobs, futures, strict=True)
               if (error := future.exception()) is not None]
     if errors:
@@ -157,20 +158,24 @@ def _extract_objects(objects, output_dir: Path) -> None:
     supported = {"Sprite", "Texture2D", "TextAsset", "MonoBehaviour", "AnimationClip"}
     loaded = [(obj, obj.read()) for obj in objects if obj.type.name in supported]
     sprites = {data.m_Name for obj, data in loaded if obj.type.name == "Sprite"}
-    if output_dir.resolve() != output_dir or output_dir.is_symlink():
+    if is_link(output_dir) or (output_dir.exists() and not output_dir.is_dir()):
         raise ValueError(f"资源包输出路径不是普通目录：{output_dir}")
     output_dir.mkdir(parents=True, exist_ok=True)
+    used_names = {filename_key(path.name) for path in output_dir.iterdir()}
     for obj, data in loaded:
         kind = obj.type.name
         if kind == "Texture2D" and data.m_Name in sprites:
             continue
         name = data.m_Name or str(obj.path_id)
         validate_name(name)
+        suffix = ".png" if kind in ("Sprite", "Texture2D") else ".json"
+        if kind != "TextAsset" and not name.endswith(suffix):
+            name += suffix
         path = output_dir / name
-        if kind != "TextAsset":
-            path = path.with_suffix(".png" if kind in ("Sprite", "Texture2D") else ".json")
-        if path.is_symlink() or path.resolve() != path:
-            raise ValueError(f"资源包输出路径不是普通文件：{path}")
+        key = filename_key(name)
+        if key in used_names or path.exists() or is_link(path):
+            raise ValueError(f"资源包内的输出文件名冲突：{name}")
+        used_names.add(key)
         if kind in ("Sprite", "Texture2D"):
             data.image.save(path)
         elif kind == "TextAsset":
@@ -237,7 +242,7 @@ def download(cache_root: Path, catalog: Catalog, names: list[str]) -> dict[str, 
     """Locate or fetch bundles by catalog identity and return the paths for this revision."""
     entries = {entry.name: entry for entry in catalog.assetBundles}
     paths = {}
-    jobs = []
+    bundle_root = cache_root / "raw" / "assetbundles"
     for name in dict.fromkeys(names):
         validate_name(name)
         entry = entries[name]
@@ -245,14 +250,15 @@ def download(cache_root: Path, catalog: Catalog, names: list[str]) -> dict[str, 
         # When no content hash is available, the catalog revision also identifies the file.
         identity = (entry.size, entry.md5.lower() or (catalog.revisionId, entry.objectName, entry.url))
         version = hashlib.sha256(json_bytes(identity)).hexdigest()
-        path = cache_root / "raw" / "assetbundles" / version / name
-        paths[name] = path
-        if not _cached_bundle(cache_root, path, entry):
-            jobs.append((entry, path))
-    if jobs:
-        for path, checksum in _fetch_bundles(jobs).items():
-            write_atomic(_cache_metadata(cache_root, path), checksum.encode("ascii"))
-    missing = [name for name, path in paths.items() if not nonempty(path)]
-    if missing:
-        raise RuntimeError("下载后仍缺少资源：" + ", ".join(missing))
+        paths[name] = bundle_root / version / name
+    if not paths:
+        return paths
+    with path_lock(bundle_root / ".downloads"):
+        jobs = [(entries[name], path) for name, path in paths.items() if not _cached_bundle(cache_root, path, entries[name])]
+        if jobs:
+            for path, checksum in _fetch_bundles(jobs).items():
+                write_atomic(_cache_metadata(cache_root, path), checksum.encode("ascii"))
+        missing = [name for name, path in paths.items() if not nonempty(path)]
+        if missing:
+            raise RuntimeError("下载后仍缺少资源：" + ", ".join(missing))
     return paths

@@ -6,11 +6,11 @@ import itertools
 import json
 import re
 import unicodedata
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from pathlib import Path
 
-from .util import filesystem_path
+from .util import filename_key, filesystem_path, is_link
 
 
 CARD_ID = re.compile(r"(\d{5})-\d+-([a-z0-9]+-\d{4}-\d{2})")
@@ -73,9 +73,13 @@ def candidates(base: str, identifier: str) -> Iterator[str]:
         yield f"{base} [{identifier}-{attempt}]"
 
 
-def list_names(root: Path) -> dict[str, Path]:
+def list_names(root: Path) -> dict[str, list[Path]]:
     root = filesystem_path(root)
-    return {p.name.casefold(): p for p in root.iterdir()} if root.is_dir() else {}
+    names: dict[str, list[Path]] = defaultdict(list)
+    if root.is_dir():
+        for path in root.iterdir():
+            names[filename_key(path.name)].append(path)
+    return names
 
 
 def read_export_info(folder: Path) -> dict:
@@ -113,7 +117,8 @@ def same_export_owner(first: str | None, second: str) -> bool:
 
 def exported_keys(root: Path) -> set[str]:
     """Owners (card ID or resource name) of the exports already in ``root``."""
-    owners = {owner for path in list_names(root).values() if path.is_dir() and (owner := export_owner(path))}
+    owners = {owner for paths in list_names(root).values() for path in paths
+              if not is_link(path) and path.is_dir() and (owner := export_owner(path))}
     return owners | {"card-" + owner for owner in owners if CARD_ID.fullmatch(owner)}
 
 
@@ -123,8 +128,8 @@ def export_key(row: dict) -> str:
 
 def export_names(rows: list[dict], all_cards: list[dict], root: Path) -> list[tuple[str, str]]:
     """Return (folder, model basename), stable even when downloading one duplicate."""
-    titles = Counter(card_filename(r["name"]).casefold() for r in all_cards)
-    same_character = Counter((card_filename(r["name"]).casefold(), r["character_id"]) for r in all_cards)
+    titles = Counter(filename_key(card_filename(r["name"])) for r in all_cards)
+    same_character = Counter((filename_key(card_filename(r["name"])), r["character_id"]) for r in all_cards)
     existing = list_names(root)
     used = set()
     result = []
@@ -133,19 +138,21 @@ def export_names(rows: list[dict], all_cards: list[dict], root: Path) -> list[tu
         title = card_filename(row["name"])
         identifier = owner.removeprefix("card-").removeprefix("live2d_mdl_")
         base = title
-        if same_character[title.casefold(), row["character_id"]] > 1:
+        if same_character[filename_key(title), row["character_id"]] > 1:
             base = f"{title} [{identifier}]"
-        elif titles[title.casefold()] > 1:
+        elif titles[filename_key(title)] > 1:
             who = card_filename(row.get("character") or row["character_id"])
             base = f"{title}（{_truncate(who, 60)}）"
         for candidate in candidates(base, identifier):
-            key = candidate.casefold()
-            path = existing.get(key)
-            owned = path is not None and path.is_dir() and same_export_owner(export_owner(path), owner)
-            if key not in used and (owned or (path is None and key + ".zip" not in existing)):
-                folder = path.name if owned else candidate
+            key = filename_key(candidate)
+            paths = existing.get(key, [])
+            path = paths[0] if len(paths) == 1 else None
+            owned = (path is not None and not is_link(path) and path.is_dir()
+                     and same_export_owner(export_owner(path), owner))
+            if key not in used and (owned or (not paths and key + ".zip" not in existing)):
+                folder = path.name if path is not None else candidate
                 break
         validate_name(folder)
-        used.add(folder.casefold())
+        used.add(filename_key(folder))
         result.append((folder, title))
     return result
