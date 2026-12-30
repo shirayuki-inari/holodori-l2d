@@ -29,5 +29,5 @@ def ensure_config(model_file: Path, *, existing_icon: bool = False) -> Path:
             "IdleAnimationWhenTrackingLost": "",
         },
     }
-    write_atomic(destination, json_bytes(config))
+    write_atomic(destination, json_bytes(config), mode=0o666)
     return destination

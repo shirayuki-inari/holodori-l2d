@@ -121,14 +121,14 @@ output/
 - **VTube Studio settings**: `.vtube.json` is created only on the first export and is never rewritten afterwards, even with `--force`, so your VTube Studio settings are preserved.
 - **Overwriting**: existing files with different content cause an error unless `--force` is given; an existing ZIP with the same name is also only updated with `--force`.
 - **ZIP contents**: archives include regular files within the export folders and skip symbolic links.
-- **Re-exporting**: `.holodori-model.json` records the files this tool generated. A re-export deletes files from the previous export that are no longer produced; files you added yourself, `.vtube.json` and `icon.jpg` are never deleted.
+- **Re-exporting**: `.holodori-model.json` records the files this tool generated. Re-exports remove stale generated files while preserving your own files, `.vtube.json` and `icon.jpg`. The hidden `.holodori-locks/` directory coordinates exports and ZIP writes across processes.
 
 ## Options
 
 | Option | Description |
 | --- | --- |
 | `--lang chs\|cht` | Search Simplified (default) or Traditional Chinese data |
-| `--character <name or number>` | Filter search results by character |
+| `--character <name or number>` | Filter interactive search results by character |
 | `--refresh` | Update the card catalog, or refresh the download index in ID and batch modes |
 | `-o, --output-root <dir>` | Output folder, default `./output` |
 | `--cache-root <dir>` | Download and search cache, defaults to the system's `holodori-l2d` user cache directory |
@@ -137,7 +137,7 @@ output/
 | `--force` | Overwrite existing output with different content |
 | `--experimental-motions` | **Experimental**: also export candidate motions |
 | `--motion-level <level>` | Motion level for the option above, default `lv05` |
-| `--app-version <version>` | Default `auto`: if the server rejects the known version as outdated, look up official stores and retry; a specific game version can also be set manually |
+| `--app-version <version>` | For interactive search and `--pack-character`. The default `auto` looks up official stores and retries when the known version is outdated |
 | `--catalog <file>` | Use a specific asset catalog file |
 | `--version` | Show the version |
 

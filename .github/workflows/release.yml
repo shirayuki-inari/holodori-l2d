@@ -23,7 +23,8 @@ jobs:
           python-version: "3.13"
       - name: Run offline tests
         run: |
-          python -m pip install -e ".[test]" build
+          python -m pip install -e ".[test]" build ruff==0.17.6
+          python -m ruff check
           python -m pytest -q
       - name: Check that the tag matches the package version
         id: version
@@ -36,6 +37,26 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Build wheel and source archive
         run: python -m build
+      - name: Check wheel with native asset dependencies
+        run: |
+          python -m venv "$RUNNER_TEMP/holodori-wheel"
+          python="$RUNNER_TEMP/holodori-wheel/bin/python"
+          wheels=(dist/*.whl)
+          "$python" -m pip install "${wheels[0]}[assets]"
+          "$python" -m holodori_l2d --version
+          "$python" - <<'PY'
+          import sys
+
+          from holodori_l2d.assets import unity_loading
+
+          assert "cricodecs" not in sys.modules
+          with unity_loading() as unity:
+              assert "cricodecs" not in sys.modules
+              from holodori_asset_tools.entrypoint.extract import AssetBundle
+              assert callable(AssetBundle.load)
+              assert "cricodecs" in sys.modules
+              assert callable(unity.load)
+          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-files

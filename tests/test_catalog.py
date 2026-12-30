@@ -3,13 +3,15 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
+import pytest
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.padding import PKCS7
 
 from holodori_l2d import catalog
 
 
-def test_octo_catalog_uses_current_config_and_preserves_download_metadata(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fallback", [None, 403, 200])
+def test_octo_catalog_prefers_global_and_falls_back_when_needed(tmp_path, monkeypatch, fallback):
     def field(number, value):
         if isinstance(value, str):
             value = value.encode("utf-8")
@@ -29,11 +31,16 @@ def test_octo_catalog_uses_current_config_and_preserves_download_metadata(tmp_pa
     def handler(request):
         requests.append(request.url.path)
         if request.url.path.endswith("/global/appver.json"):
-            return httpx.Response(200, json={"version_name": "1.2.9", "android_octo_key": "older"})
+            return httpx.Response(200, json={
+                "version_name": "1.2.9", "android_octo_key": "previous" if fallback else key,
+                "android_app_octo_key": "synthetic-client",
+            })
         if request.url.path.endswith("/jp/appver.json"):
             return httpx.Response(200, json={
                 "version_name": "1.2.101", "android_octo_key": key, "android_app_octo_key": "synthetic-client",
             })
+        if request.headers["X-OCTO-KEY"] == "previous":
+            return httpx.Response(fallback, content=b"invalid")
         assert request.headers["X-OCTO-KEY"] == key
         assert request.headers["X-APP-OCTO-KEY"] == "synthetic-client"
         return httpx.Response(200, content=body)
@@ -47,7 +54,9 @@ def test_octo_catalog_uses_current_config_and_preserves_download_metadata(tmp_pa
         catalog.Entry(model, "bundle-file", "https://cdn.example.invalid/bundle-file", 4, checksum),
     ]
     assert catalog.load_catalog(path, [model]) == snapshot
-    assert len(requests) == 3
+    assert requests[0].endswith("/global/appver.json")
+    assert "/asset/" in requests[1]
+    assert len(requests) == (4 if fallback else 2)
 
 
 def test_slower_refresh_does_not_overwrite_newer_catalog(tmp_path, monkeypatch):

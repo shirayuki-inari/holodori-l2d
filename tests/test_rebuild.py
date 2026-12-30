@@ -174,6 +174,22 @@ def test_streamed_curve_round_trips_to_bezier(tmp_path, monkeypatch, offset):
     with pytest.raises(ValueError, match="动作流曲线索引无效"):
         _motion_json(bundle)
 
+    clip["m_ClipBindingConstant"]["genericBindings"] *= 2
+    data = clip["m_MuscleClip"]["m_Clip"]["data"]
+    data["m_StreamedClip"] = {"data": [], "curveCount": 0}
+    dense = {"m_CurveCount": 1, "m_FrameCount": 2, "m_SampleRate": 1,
+             "m_BeginTime": offset, "m_SampleArray": [1.0, 2.0]}
+    data["m_DenseClip"] = dense
+    data["m_ConstantClip"] = {"data": [3.0]}
+    _, rebuilt = _motion_json(bundle)
+    assert [curve["Segments"] for curve in rebuilt["Curves"]] == [
+        [0, 1, 0, 1, 2], [0, 3, 0, 2, 3],
+    ]
+    for invalid in ({"m_SampleRate": 0}, {"m_SampleRate": float("nan")}, {"m_SampleArray": [1.0]}):
+        data["m_DenseClip"] = {**dense, **invalid}
+        with pytest.raises(ValueError, match="密集曲线采样无效"):
+            _motion_json(bundle)
+
 
 def test_duplicate_motion_names_get_distinct_files(monkeypatch):
     from holodori_l2d import rebuild as module
@@ -184,6 +200,22 @@ def test_duplicate_motion_names_get_distinct_files(monkeypatch):
     files = [item["File"] for item in groups["Idle"]]
     assert files == ["motions/live2d_mot_idle-01.motion3.json", "motions/live2d_mot_idle-01-2.motion3.json"]
     assert [written[file]["bundle"] for file in files] == ["first", "second"]
+
+
+@pytest.mark.parametrize("name", ["CON", "trailing."])
+def test_motion_and_expression_names_must_be_portable(tmp_path, monkeypatch, name):
+    from holodori_l2d import rebuild as module
+
+    monkeypatch.setattr(module, "_convert_motion", lambda path: (name, {}))
+    with pytest.raises(ValueError, match="无效或不安全"):
+        module._write_motions(["motion"], lambda *args: pytest.fail("Unsafe motion should not be written"))
+
+    folder = tmp_path / f"live2d_exp_{name}_00001_000"
+    folder.mkdir()
+    (folder / f"{folder.name}.json").write_text('{"Type": "Live2D Expression"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="无效或不安全"):
+        module._write_expressions(tmp_path / "model", "00001",
+                                  lambda *args: pytest.fail("Unsafe expression should not be written"))
 
 
 def test_model_json_streams_only_top_level_fields(tmp_path):

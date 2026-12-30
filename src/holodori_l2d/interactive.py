@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Set
 from dataclasses import dataclass
 
 from . import search
@@ -22,7 +23,7 @@ class CharacterPackRequest:
     character_id: str
 
 
-def select_cards(rows: list[dict], *, exported: set[str] = frozenset(), settings: dict | None = None,
+def select_cards(rows: list[dict], *, exported: Set[str] = frozenset(), settings: dict | None = None,
                  input=None, output=None) -> list[dict] | CharacterPackRequest | None:
     """Return the chosen rows, a character-pack request, or None to search again.
 
@@ -35,7 +36,8 @@ def select_cards(rows: list[dict], *, exported: set[str] = frozenset(), settings
     from prompt_toolkit.layout.dimension import Dimension
     from prompt_toolkit.styles import Style
 
-    cursor, selected = 0, set()
+    cursor = 0
+    selected: set[int] = set()
     settings = {"zip": False} if settings is None else settings
     available = {i for i, row in enumerate(rows) if downloadable(row)}
     if not available:
@@ -56,6 +58,7 @@ def select_cards(rows: list[dict], *, exported: set[str] = frozenset(), settings
         if cursor in available:
             selected.symmetric_difference_update({cursor})
 
+    @bindings.add("A")
     @bindings.add("a")
     def toggle_all(event):
         if selected == available:
@@ -73,10 +76,12 @@ def select_cards(rows: list[dict], *, exported: set[str] = frozenset(), settings
     def back(event):
         event.app.exit(result=None)
 
+    @bindings.add("Z")
     @bindings.add("z")
     def toggle_zip(event):
         settings["zip"] = not settings.get("zip")
 
+    @bindings.add("P")
     @bindings.add("p")
     def pack_character(event):
         event.app.exit(result=CharacterPackRequest(rows[cursor]["character_id"]))
@@ -95,7 +100,9 @@ def select_cards(rows: list[dict], *, exported: set[str] = frozenset(), settings
             style = ("class:cursor " if focused else "") + ("" if enabled else "class:disabled")
             mark = "[x]" if i in selected else "[ ]" if enabled else "[-]"
             identity = row.get("card_id") or f"服装模型 {row['resource_name']}"
-            text = " ".join(f"{'>' if focused else ' '} {mark} {row['name']}  · {character_label(row)}  · {identity}".split())
+            name = " ".join(row["name"].split())
+            character = " ".join(character_label(row).split())
+            text = f"{'>' if focused else ' '} {mark} {name}  · {character}  · {identity}"
             if not enabled:
                 text += "  （暂无模型）"
             elif export_key(row) in exported:

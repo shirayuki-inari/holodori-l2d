@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -75,9 +75,8 @@ def read_cached(path: Path) -> Catalog | None:
         return None
 
 
-def _octo_keys(client: httpx.Client) -> tuple[str, str]:
-    newest: tuple[int, ...] = ()
-    keys = master.OCTO_KEY, master.OCTO_CLIENT_KEY
+def _octo_keys(client: httpx.Client) -> Iterator[tuple[str, str]]:
+    seen = set()
     for region in ("global", "jp"):
         try:
             response = client.get(APPVER_URL.format(region=region), timeout=30)
@@ -90,14 +89,18 @@ def _octo_keys(client: httpx.Client) -> tuple[str, str]:
         version = data.get("version_name")
         if not isinstance(version, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version):
             continue
-        parsed = tuple(map(int, version.split(".")))
-        if parsed > newest:
-            api_key = data.get("android_octo_key")
-            client_key = data.get("android_app_octo_key")
-            keys = (api_key if isinstance(api_key, str) and api_key else master.OCTO_KEY,
-                    client_key if isinstance(client_key, str) and client_key else master.OCTO_CLIENT_KEY)
-            newest = parsed
-    return keys
+        api_key = data.get("android_octo_key")
+        client_key = data.get("android_app_octo_key")
+        if not any(isinstance(key, str) and key for key in (api_key, client_key)):
+            continue
+        keys = (api_key if isinstance(api_key, str) and api_key else master.OCTO_KEY,
+                client_key if isinstance(client_key, str) and client_key else master.OCTO_CLIENT_KEY)
+        if keys not in seen:
+            seen.add(keys)
+            yield keys
+    default = master.OCTO_KEY, master.OCTO_CLIENT_KEY
+    if default not in seen:
+        yield default
 
 
 def _decode(body: bytes, api_key: str) -> Catalog:
@@ -130,16 +133,31 @@ def _decode(body: bytes, api_key: str) -> Catalog:
         raise ValueError("Octo 索引缺少版本、资源 URL 或 Live2D 模型")
     for entry in entries:
         entry.url = url_format.replace("{o}", entry.objectName)
+        try:
+            url = httpx.URL(entry.url)
+        except httpx.InvalidURL:
+            raise ValueError("Octo 索引包含无效的资源 URL") from None
+        if url.scheme != "https" or not url.host or url.userinfo:
+            raise ValueError("Octo 索引的资源 URL 必须使用 HTTPS")
     return catalog
 
 
 def _fetch() -> Catalog:
+    failure: Exception | None = None
     with httpx.Client(http2=True, timeout=120, follow_redirects=True) as client:
-        api_key, client_key = _octo_keys(client)
-        response = client.get(f"https://{master.HOST}/asset/v2/pub/a/5/v/200001/list/0",
-                              headers={"X-OCTO-KEY": api_key, "X-APP-OCTO-KEY": client_key})
-        response.raise_for_status()
-        return _decode(response.content, api_key)
+        for api_key, client_key in _octo_keys(client):
+            response = client.get(f"https://{master.HOST}/asset/v2/pub/a/5/v/200001/list/0",
+                                  headers={"X-OCTO-KEY": api_key, "X-APP-OCTO-KEY": client_key})
+            try:
+                response.raise_for_status()
+                return _decode(response.content, api_key)
+            except httpx.HTTPStatusError as error:
+                if response.status_code not in {401, 403}:
+                    raise
+                failure = error
+            except ValueError as error:
+                failure = error
+    raise RuntimeError("无法使用候选密钥读取国际服 Octo 资源索引") from failure
 
 
 def load_catalog(path: Path, wanted: Iterable[str] = (), *, refreshable: bool = True,

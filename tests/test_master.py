@@ -2,6 +2,8 @@ import hashlib
 import hmac
 import sqlite3
 import struct
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import h2.config
 import h2.connection
@@ -74,39 +76,88 @@ def test_grpc_error_in_trailers_is_not_http_success(monkeypatch, http_status, gr
     server.initiate_connection()
 
     class Stream:
-        def __enter__(self):
-            return self
+        def get_extra_info(self, name):
+            assert name == "ssl_object"
+            return SimpleNamespace(selected_alpn_protocol=lambda: "h2")
 
-        def __exit__(self, *args):
-            pass
-
-        def selected_alpn_protocol(self):
-            return "h2"
-
-        def sendall(self, data):
+        def write(self, data, timeout):
             for event in server.receive_data(data):
                 if isinstance(event, h2.events.StreamEnded):
                     server.send_headers(1, [(":status", http_status), ("content-type", "application/grpc")])
                     server.send_headers(1, [("grpc-status", grpc_status), ("grpc-message", detail)], end_stream=True)
 
-        def recv(self, size):
+        def read(self, size, timeout):
             return server.data_to_send()
 
-    stream = Stream()
-
-    class Context:
-        def set_alpn_protocols(self, protocols):
-            pass
-
-        def wrap_socket(self, connection, **kwargs):
-            return stream
-
-    monkeypatch.setattr(master.socket, "create_connection", lambda *a, **kw: stream)
-    monkeypatch.setattr(master.ssl, "create_default_context", Context)
+    monkeypatch.setattr(master, "_master_stream", lambda context: nullcontext(Stream()))
     with pytest.raises(master.MasterRequestError, match=f"gRPC {grpc_status}") as caught:
         master._master_request("chs", "1.2.1")
     assert caught.value.outdated is outdated
     assert ("try later" if detail == "try%20later" else detail) in str(caught.value)
+
+
+@pytest.mark.parametrize("proxy,bypass", [("https", False), ("all", False), ("https", True)])
+def test_master_proxy_connect_and_bypass(monkeypatch, proxy, bypass):
+    from httpcore import HTTPConnection, MockBackend
+
+    backend = MockBackend([b"HTTP/1.1 200 Connection Established\r\n\r\n"])
+    stream = backend.connect_tcp("proxy.invalid", 8080)
+    calls = []
+    writes = []
+
+    def connect(host, port, **kwargs):
+        calls.append(("tcp", host, port))
+        return stream
+
+    def start_tls(context, server_hostname, timeout):
+        calls.append(("tls", server_hostname))
+        return stream
+
+    monkeypatch.setattr(stream, "start_tls", start_tls)
+    monkeypatch.setattr(stream, "write", lambda data, timeout: writes.append(data))
+    monkeypatch.setattr(backend, "connect_tcp", connect)
+    monkeypatch.setattr(master.httpcore, "SyncBackend", lambda: backend)
+    monkeypatch.setattr(master.httpcore, "HTTPConnection",
+                        lambda origin, **kwargs: HTTPConnection(origin, network_backend=backend, **kwargs))
+    monkeypatch.setattr(master, "getproxies", lambda: {proxy: "http://user:pass@proxy.invalid:8080"})
+    monkeypatch.setattr(master, "proxy_bypass", lambda host: bypass and host == f"{master.HOST}:443")
+    with master._master_stream(httpx.create_ssl_context()) as tunnel:
+        assert tunnel is stream
+    if bypass:
+        assert calls == [("tcp", master.HOST, 443), ("tls", master.HOST)]
+        assert not writes
+    else:
+        assert calls == [("tcp", "proxy.invalid", 8080), ("tls", master.HOST)]
+        request = b"".join(writes)
+        assert request.startswith(f"CONNECT {master.HOST}:443 HTTP/1.1\r\n".encode())
+        assert b"Proxy-Authorization: Basic dXNlcjpwYXNz" in request
+
+
+@pytest.mark.parametrize("violation,match", [("protocol", "HTTP/2 协议错误"), ("size", "超过大小上限")])
+def test_master_rejects_protocol_errors_and_bounds_body(monkeypatch, violation, match):
+    from h2.exceptions import ProtocolError
+
+    class Stream:
+        def get_extra_info(self, name):
+            return SimpleNamespace(selected_alpn_protocol=lambda: "h2")
+
+        def write(self, data, timeout):
+            pass
+
+        def read(self, size, timeout):
+            return b"response"
+
+    def receive(self, data):
+        if violation == "protocol":
+            raise ProtocolError("unexpected frame")
+        return [SimpleNamespace(data=b"oversized")]
+
+    monkeypatch.setattr(master, "_master_stream", lambda context: nullcontext(Stream()))
+    monkeypatch.setattr(master, "MASTER_RESPONSE_LIMIT", 2)
+    monkeypatch.setattr(h2.connection.H2Connection, "receive_data", receive)
+    monkeypatch.setattr(h2.events, "DataReceived", SimpleNamespace)
+    with pytest.raises((RuntimeError, ValueError), match=match):
+        master._master_request("chs", "1.2.1")
 
 
 def test_auto_uses_known_version_without_store_requests(monkeypatch):
@@ -258,6 +309,21 @@ def test_reads_protobuf_rows_from_sqlite_and_checks_ids(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="ID 不符"):
             master.read_table(client, pack, {1: "id", 1000: "text"}, cache)
         assert len(downloads) == 2
+
+
+def test_pack_download_stops_at_declared_size(tmp_path):
+    class LargeResponse(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"123"
+            yield b"45"
+            pytest.fail("The third chunk should never be read")
+
+    pack = {"type": "Card", "file_name": "test", "file_size": 4,
+            "crypto_key": "00" * 32, "download_url": "https://example.invalid/pack"}
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=LargeResponse()))
+    with httpx.Client(transport=transport) as client, pytest.raises(ValueError, match="超过预期长度"):
+        master.read_table(client, pack, {1: "id"}, tmp_path)
+    assert not list(tmp_path.rglob("*.pack"))
 
 
 def test_auto_reuses_last_working_store_version(tmp_path, monkeypatch):

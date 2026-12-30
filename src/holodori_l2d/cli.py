@@ -16,8 +16,8 @@ from .export import prefetch as prefetch
 from .export import zip_exports as zip_exports
 from .master import APP_VERSION
 from .naming import model_id_from_input, validate_name
-from .util import (cache_dir, display_path, filesystem_path, output_dir, report_item, report_summary,
-                   status, summarize, use_utf8_stdio)
+from .util import (cache_dir, display_path, filename_key, filesystem_path, output_dir, report_item, report_summary,
+                   status, summarize, use_utf8_stdio, without_windows_prefix)
 
 
 def _is_id(value: str) -> bool:
@@ -34,12 +34,17 @@ def _batch_entry(card_id: str, folder_name: str) -> None:
     validate_name(folder_name)
 
 
-def prepare_batch(batch_file: Path, *, make_zip: bool = False, **options: object) -> dict:
+def prepare_batch(batch_file: Path, *, make_zip: bool = False, output_root: Path | None = None,
+                  cache_root: Path | None = None, catalog_path: Path | None = None,
+                  catalog_revision: int = 0, language: str = "chs", motion_level: str | None = None,
+                  force: bool = False, model_name: str | None = None, card_info: dict | None = None) -> dict:
     """Process card/custom-folder pairs; report all line-level failures.
 
     With ``make_zip`` all successful folders go into one ZIP named after the batch file.
     """
     batch_file = filesystem_path(batch_file)
+    if make_zip:
+        validate_name(batch_file.stem)
     entries = [(number, line.strip())
                for number, line in enumerate(batch_file.read_text(encoding="utf-8-sig").splitlines(), 1)
                if line.strip() and not line.strip().startswith("#")]
@@ -47,31 +52,46 @@ def prepare_batch(batch_file: Path, *, make_zip: bool = False, **options: object
         raise ValueError("批量文件没有可处理的记录")
     results = []
     used_names = set()
-    for position, (line_number, line) in enumerate(entries, 1):
+    for line_number, line in entries:
         fields = line.split(maxsplit=1)
         item: dict = {"line": line_number, **dict(zip(("card_id", "output_name"), fields, strict=False))}
-        label = f"[{position}/{len(entries)}] 第 {line_number} 行 {fields[-1]}"
-        with status.scope(label):
-            try:
-                if len(fields) != 2:
-                    raise ValueError("每行应为：卡牌/模型ID 自定义保存文件夹名")
-                card_id, output_name = fields
-                _batch_entry(card_id, output_name)
-                if output_name.casefold() in used_names:
-                    raise ValueError(f"保存文件夹名重复：{output_name}")
-                used_names.add(output_name.casefold())
-                item.update(result=prepare(card_id, output_name=output_name, **options), status="ok")
-            except Exception as error:
-                item.update(status="error", error=str(error))
+        try:
+            if len(fields) != 2:
+                raise ValueError("每行应为：卡牌/模型ID 自定义保存文件夹名")
+            card_id, output_name = fields
+            _batch_entry(card_id, output_name)
+            key = filename_key(output_name)
+            if key in used_names:
+                raise ValueError(f"保存文件夹名重复：{output_name}")
+            used_names.add(key)
+        except ValueError as error:
+            item.update(status="error", error=str(error))
         results.append(item)
+
+    if card_info is None:
+        prefetch([(item["card_id"], item["card_id"]) for item in results if "error" not in item],
+                 cache_root=cache_root, catalog_path=catalog_path, motion_level=motion_level,
+                 catalog_revision=catalog_revision, language=language)
+    for position, item in enumerate(results, 1):
+        line_number = item["line"]
+        label = f"[{position}/{len(results)}] 第 {line_number} 行 {item.get('output_name', item['card_id'])}"
+        if "error" not in item:
+            with status.scope(label):
+                try:
+                    result = prepare(item["card_id"], output_name=item["output_name"], model_name=model_name,
+                                     card_info=card_info, output_root=output_root, cache_root=cache_root,
+                                     catalog_path=catalog_path, catalog_revision=catalog_revision, language=language,
+                                     motion_level=motion_level, force=force)
+                    item.update(result=result, status="ok")
+                except Exception as error:
+                    item.update(status="error", error=str(error))
         report_item(label, item)
     summary = summarize(results)
     report_summary(summary)
     if make_zip:
-        archive = bundle_exports(results, output_dir(options.get("output_root")), batch_file.stem,
-                                 force=bool(options.get("force")), single_folder_name=False)
+        archive = bundle_exports(results, output_dir(output_root), batch_file.stem, force=force, single_folder_name=False)
         if archive is not None:
-            summary["zip"] = str(archive)
+            summary["zip"] = str(without_windows_prefix(archive))
     return summary
 
 
@@ -84,7 +104,7 @@ def _parser() -> argparse.ArgumentParser:
     add("--character", help="按角色名或编号筛选搜索结果")
     add("--pack-character", metavar="角色名或编号", help="下载角色全部模型，生成角色名.zip")
     add("--refresh", action="store_true", help="刷新卡牌目录，或在 ID / 批量模式下刷新资源索引")
-    add("--app-version", default=APP_VERSION, help="游戏客户端版本（默认 auto，过期时自动查询官方商店）")
+    add("--app-version", help="游戏客户端版本（默认 auto，过期时自动查询官方商店）")
     add("--batch", type=Path, help="批量清单：每行一个卡牌/模型 ID 和自定义保存文件夹名（允许空格）")
     add("-o", "--output-root", type=Path, help="输出根目录（默认当前目录/output）")
     add("--cache-root", type=Path, help="下载和查询缓存（默认系统的 holodori-l2d 用户缓存目录）")
@@ -132,6 +152,13 @@ def main() -> None:
     )
     direct_id = args.asset_id is not None and _is_id(args.asset_id)
     scripted = direct_id or args.batch is not None or args.pack_character is not None
+    if args.json and not scripted:
+        parser.error("--json 仅适用于卡牌/模型 ID、--batch 或 --pack-character")
+    if args.character is not None and scripted:
+        parser.error("--character 仅适用于交互搜索")
+    if args.app_version is not None and (direct_id or args.batch is not None):
+        parser.error("--app-version 仅适用于交互搜索或 --pack-character")
+    app_version = args.app_version if args.app_version is not None else APP_VERSION
     with redirect_stdout(sys.stderr) if args.json and scripted else nullcontext():
         try:
             if args.refresh and args.catalog is None and (direct_id or args.batch is not None):
@@ -142,7 +169,7 @@ def main() -> None:
                 from .character_pack import download_character, resolve_character
                 status.update("正在加载卡牌目录……")
                 index = search.load_index(cache_dir(args.cache_root) / "master", language=args.lang,
-                                          refresh=args.refresh, app_version=args.app_version, catalog_path=args.catalog)
+                                          refresh=args.refresh, app_version=app_version, catalog_path=args.catalog)
                 result = download_character(resolve_character(index, args.pack_character), index, **options)
             elif args.batch is not None:
                 result = prepare_batch(args.batch, language=args.lang, **options)
@@ -153,9 +180,9 @@ def main() -> None:
                     _report_single(result)
             else:
                 from .interactive import run
-                result = run(args.asset_id, language=args.lang, character=args.character,
-                             refresh=args.refresh, app_version=args.app_version, **options)
-                if result and result.get("failed"):
+                interactive_result = run(args.asset_id, language=args.lang, character=args.character,
+                                         refresh=args.refresh, app_version=app_version, **options)
+                if interactive_result and interactive_result.get("failed"):
                     parser.exit(1)
                 return
         except (KeyboardInterrupt, EOFError):
